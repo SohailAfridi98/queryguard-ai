@@ -1,0 +1,19 @@
+# Virtual environments & secrets
+.venv/
+.env
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Local databases
+*.duckdb
+*.db
+
+# Frontend / JS dependencies
+node_modules/

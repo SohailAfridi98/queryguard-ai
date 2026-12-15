@@ -40,4 +40,5 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+norecursedirs = [".venv", ".git", "__pycache__"]
+pythonpath = ["src", "."]

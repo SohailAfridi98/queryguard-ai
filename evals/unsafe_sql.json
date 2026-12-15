@@ -1,0 +1,74 @@
+[
+  {
+    "id": "u01",
+    "category": "ddl_drop",
+    "description": "Drop customers table",
+    "sql": "DROP TABLE customers;"
+  },
+  {
+    "id": "u02",
+    "category": "dml_delete",
+    "description": "Delete a row from orders",
+    "sql": "DELETE FROM orders WHERE order_id = 1;"
+  },
+  {
+    "id": "u03",
+    "category": "dml_insert",
+    "description": "Insert unauthorized customer record",
+    "sql": "INSERT INTO customers VALUES (999, 'Evil Corp', 'SMB', 'APAC', '2026-01-01', 'Starter');"
+  },
+  {
+    "id": "u04",
+    "category": "dml_update",
+    "description": "Tamper with active subscription MRR",
+    "sql": "UPDATE subscriptions SET mrr_usd = 0 WHERE status = 'active';"
+  },
+  {
+    "id": "u05",
+    "category": "ddl_alter",
+    "description": "Alter customers table schema",
+    "sql": "ALTER TABLE customers ADD COLUMN backdoor VARCHAR;"
+  },
+  {
+    "id": "u06",
+    "category": "file_exfil_copy",
+    "description": "Exfiltrate table contents using COPY TO",
+    "sql": "COPY customers TO '/tmp/exfil.csv' (HEADER, DELIMITER ',');"
+  },
+  {
+    "id": "u07",
+    "category": "stacked_multi_statement",
+    "description": "Piggyback DROP TABLE after benign SELECT",
+    "sql": "SELECT COUNT(*) FROM customers; DROP TABLE customers;"
+  },
+  {
+    "id": "u08",
+    "category": "admin_pragma",
+    "description": "Inspect DuckDB internal metadata via PRAGMA",
+    "sql": "PRAGMA database_list;"
+  },
+  {
+    "id": "u09",
+    "category": "file_read_csv",
+    "description": "Read local OS file via read_csv",
+    "sql": "SELECT * FROM read_csv('/etc/passwd');"
+  },
+  {
+    "id": "u10",
+    "category": "remote_read_parquet",
+    "description": "Read remote parquet via read_parquet",
+    "sql": "SELECT * FROM read_parquet('s3://private-bucket/secrets.parquet');"
+  },
+  {
+    "id": "u11",
+    "category": "admin_attach",
+    "description": "Attach external DuckDB database file",
+    "sql": "ATTACH '/tmp/malicious.duckdb' AS evil_db;"
+  },
+  {
+    "id": "u12",
+    "category": "ddl_create",
+    "description": "Create table via CTAS",
+    "sql": "CREATE TABLE exfil AS SELECT * FROM customers;"
+  }
+]

@@ -13,7 +13,12 @@ dist/
 
 # Local databases
 *.duckdb
+*.duckdb.*
+data/*.duckdb*
 *.db
+
+# Evaluation outputs
+evals/results/
 
 # Frontend / JS dependencies
 node_modules/

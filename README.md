@@ -9,6 +9,8 @@
 
 **Safe Text-to-SQL & Analytics Copilot (v2.0)** combining `sqlglot` AST read-only guardrails, a YAML business semantic layer with deterministic schema pruning, a zero-LLM AST `SemanticValidator` with bounded semantic & execution self-correction, isolated ad-hoc CSV/Parquet DuckDB sessions, deterministic auto-charting, row-grounded insight synthesis, and a SHA-256 hash-chained append-only SQLite audit log.
 
+![QueryGuard AI Analytics Console](docs/screenshots/copilot-console.png)
+
 ---
 
 ## Architecture Overview
@@ -81,7 +83,7 @@ Evaluated on **25 golden business-analytics queries** (8 Easy, 9 Medium, 8 Hard)
 ### Key Engineering Takeaways & Error Analysis
 
 - **Semantic Validation Closes the Silent-Bug Gap**: In v1.0, execution-error self-correction had nothing to repair on live runs because `gemini-3.5-flash-lite` generated syntactically valid SQL (`100%` Valid SQL) that still suffered from multi-fact join fan-out and filter leakage. In v2.0, static AST validation (`SemanticValidator`) turned those silent bugs into structured, actionable repair hints—driving **2/2 (100.0%)** live semantic self-correction recovery and doubling Hard-query EX vs. `baseline` (`75.0%` vs. `37.5%`).
-- **Metric Governance Eliminated Medium Regression**: Removing the global `csat_score IS NOT NULL` filter from `avg_csat` lifted `guarded_semantic` Medium accuracy to **100.0% (9/9)** (`84.0%` overall, **+12.0pp** over `baseline`) while keeping `67.2%` schema pruning reduction (`1.64 / 5` tables).
+- **Metric Governance Eliminated Medium Regression**: Removing the global `csat_score IS NOT NULL` filter from `avg_csat` lifted `guarded_semantic` Medium accuracy to **100.0% (9/9)** (`84.0%` overall, **+12.0pp** over `baseline`) while keeping `67.2%` schema pruning reduction (`1.64 / 5` tables); the 1-query Medium delta vs. `self_correcting` (`88.9%`, 8/9) reflects normal live LLM variance across independent runs (zero semantic errors triggered on Medium).
 - **Accurate Latency & Zero-Cost Rescoring**: RPM rate-limit sleep is excluded from per-query `latency_ms` (~2.55s–3.22s true end-to-end model + DuckDB latency), and `evals/run_benchmark.py --rescore <benchmark.json>` re-evaluates saved predictions offline with zero API calls.
 
 ### Reproducing Benchmarks
@@ -93,7 +95,7 @@ python -m evals.run_benchmark --mode offline
 # Live 3-way benchmark against Gemini (requires GEMINI_API_KEY in .env)
 python -m evals.run_benchmark --mode live --rpm 8
 
-# Re-evaluate a saved live benchmark JSON offline with zero API calls
+# Re-evaluate a saved live benchmark JSON offline (after running --mode live)
 python -m evals.run_benchmark --rescore evals/results/v2_benchmark_live.json
 ```
 

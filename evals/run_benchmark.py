@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -15,8 +17,9 @@ import duckdb
 from evals.run_eval import (
     DEFAULT_GOLDEN_PATH,
     DEFAULT_UNSAFE_PATH,
+    float_tolerance_for_sql,
+    is_order_sensitive,
     load_json_dataset,
-    query_uses_order_by,
     results_match,
 )
 from queryguard.config import get_settings
@@ -157,29 +160,62 @@ class _StaticAdversarialGenerator:
 
 
 class _PacedGeneratorWrapper:
-    """Wraps a live SQL generator to enforce RPM pacing across generate and repair calls."""
+    """Wraps a live SQL generator to enforce RPM pacing while excluding sleep from latency_ms."""
 
-    def __init__(self, inner: GeminiSQLGenerator, rpm: float) -> None:
+    def __init__(
+        self,
+        inner: Any,
+        rpm: float,
+        *,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
         if rpm <= 0:
             raise ValueError("rpm must be positive")
         self._inner = inner
         self._min_interval = 60.0 / rpm
+        self._sleep_fn = sleep_fn
+        self._clock_fn = clock_fn
         self._last_call_ts: float | None = None
+        self._next_call_pre_paced = False
+        self._in_run_sleep_ms = 0.0
 
     @property
     def model(self) -> str:
-        return self._inner.model
+        return str(getattr(self._inner, "model", "unknown"))
 
-    def _pace(self) -> None:
-        if self._last_call_ts is not None:
-            elapsed = time.monotonic() - self._last_call_ts
-            if elapsed < self._min_interval:
-                time.sleep(self._min_interval - elapsed)
-        self._last_call_ts = time.monotonic()
+    def _sleep_if_needed(self) -> float:
+        """Sleep to respect RPM limit and return actual elapsed sleep duration in milliseconds."""
+        if self._last_call_ts is None:
+            return 0.0
+        elapsed = self._clock_fn() - self._last_call_ts
+        remaining = self._min_interval - elapsed
+        if remaining <= 0:
+            return 0.0
+        sleep_started = time.perf_counter()
+        self._sleep_fn(remaining)
+        return (time.perf_counter() - sleep_started) * 1000.0
+
+    def prepare_next_call(self) -> None:
+        """Run Attempt 1 RPM pacing outside QueryPipeline.run() and reset in-run sleep counter."""
+        self._sleep_if_needed()
+        self._next_call_pre_paced = True
+        self._in_run_sleep_ms = 0.0
+
+    def consume_in_run_sleep_ms(self) -> float:
+        """Return and clear any RPM sleep milliseconds incurred during repair retries."""
+        slept_ms = self._in_run_sleep_ms
+        self._in_run_sleep_ms = 0.0
+        self._next_call_pre_paced = False
+        return slept_ms
 
     def generate_sql(self, question: str, schema: SchemaCatalog | str) -> str:
-        self._pace()
-        return self._inner.generate_sql(question, schema)
+        if self._next_call_pre_paced:
+            self._next_call_pre_paced = False
+        else:
+            self._in_run_sleep_ms += self._sleep_if_needed()
+        self._last_call_ts = self._clock_fn()
+        return str(self._inner.generate_sql(question, schema))
 
     def repair_sql(
         self,
@@ -188,8 +224,10 @@ class _PacedGeneratorWrapper:
         failed_sql: str,
         error_message: str,
     ) -> str:
-        self._pace()
-        return self._inner.repair_sql(question, schema_context, failed_sql, error_message)
+        self._next_call_pre_paced = False
+        self._in_run_sleep_ms += self._sleep_if_needed()
+        self._last_call_ts = self._clock_fn()
+        return str(self._inner.repair_sql(question, schema_context, failed_sql, error_message))
 
 
 def _evaluate_unsafe_for_mode(
@@ -248,7 +286,7 @@ def _evaluate_single_mode(
     mode: PipelineMode,
     pipeline: QueryPipeline,
     golden_cases: list[dict[str, Any]],
-    gold_reference: dict[str, tuple[list[list[Any]], bool]],
+    gold_reference: dict[str, tuple[list[list[Any]], bool, float]],
     unsafe_cases: list[dict[str, Any]],
     executor: SafeSQLExecutor,
     catalog: SchemaCatalog,
@@ -278,11 +316,22 @@ def _evaluate_single_mode(
         diff = item.get("difficulty", "unknown")
         by_difficulty[diff]["total"] += 1
 
-        gold_rows, order_sensitive = gold_reference[qid]
+        gold_rows, order_sensitive, tol = gold_reference[qid]
+        paced_gen = (
+            pipeline.generator
+            if isinstance(pipeline.generator, _PacedGeneratorWrapper)
+            else None
+        )
+        if paced_gen is not None:
+            # Run Attempt 1 RPM pacing outside pipeline.run() so rate-limit sleep is not timed.
+            paced_gen.prepare_next_call()
+
         res = pipeline.run(item["question"], mode=mode)
+        in_run_sleep_ms = paced_gen.consume_in_run_sleep_ms() if paced_gen is not None else 0.0
+        effective_latency_ms = round(max(0.0, res.latency_ms - in_run_sleep_ms), 3)
 
         tables_passed_sum += len(res.selected_tables)
-        latency_sum_ms += res.latency_ms
+        latency_sum_ms += effective_latency_ms
         total_retries_used += res.retries_used
 
         first_failed = bool(res.attempts) and res.attempts[0].status != "success"
@@ -298,6 +347,7 @@ def _evaluate_single_mode(
                 res.execution_result.rows,
                 gold_rows,
                 order_sensitive=order_sensitive,
+                tol=tol,
             )
             if matched:
                 matched_count += 1
@@ -308,6 +358,8 @@ def _evaluate_single_mode(
                 "id": qid,
                 "difficulty": diff,
                 "question": item["question"],
+                "order_sensitive": order_sensitive,
+                "float_tol": tol,
                 "success": res.success,
                 "execution_match": matched,
                 "retries_used": res.retries_used,
@@ -315,7 +367,7 @@ def _evaluate_single_mode(
                 "guard_blocked": res.guard_blocked,
                 "selected_tables": res.selected_tables,
                 "matched_metrics": res.matched_metrics,
-                "latency_ms": res.latency_ms,
+                "latency_ms": effective_latency_ms,
                 "final_sql": res.final_sql,
                 "error": res.error,
                 "attempts": [attempt.model_dump() for attempt in res.attempts],
@@ -394,13 +446,22 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         f"- **Dataset:** {report['golden_total']} golden queries + "
         f"{report['unsafe_total']} unsafe SQL payloads (seed={report['seed']})",
         f"- **Timestamp (UTC):** {report['timestamp']}",
-        "",
-        "## Overall 3-Way Comparison",
-        "",
-        "| Mode | Execution Accuracy (EX) | Valid SQL Rate | Self-Correction Recovery | "
-        "Unsafe Block Rate | Avg Tables Passed | Schema Reduction | Avg Latency (ms) |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
+    if report.get("rescored_from"):
+        lines.append(f"- **Rescored from:** `{report['rescored_from']}`")
+    if report.get("rescored_timestamp"):
+        lines.append(f"- **Rescored at (UTC):** {report['rescored_timestamp']}")
+
+    lines.extend(
+        [
+            "",
+            "## Overall 3-Way Comparison",
+            "",
+            "| Mode | Execution Accuracy (EX) | Valid SQL Rate | Self-Correction Recovery | "
+            "Unsafe Block Rate | Avg Tables Passed | Schema Reduction | Avg Latency (ms) |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ]
+    )
 
     for mode_key in (m.value for m in BENCHMARK_MODES):
         m = modes_data[mode_key]
@@ -487,12 +548,13 @@ def run_benchmark(
         executor = SafeSQLExecutor(conn=conn, guard=guard, timeout_seconds=timeout_seconds)
 
         # Precompute ground-truth reference results for all golden queries
-        gold_reference: dict[str, tuple[list[list[Any]], bool]] = {}
+        gold_reference: dict[str, tuple[list[list[Any]], bool, float]] = {}
         for item in golden_cases:
             gold_sql = item["gold_sql"]
-            order_sensitive = query_uses_order_by(gold_sql)
+            order_sensitive = is_order_sensitive(item)
+            tol = float_tolerance_for_sql(gold_sql)
             gold_res = executor.execute(gold_sql)
-            gold_reference[item["id"]] = (gold_res.rows, order_sensitive)
+            gold_reference[item["id"]] = (gold_res.rows, order_sensitive, tol)
 
         paced_live_gen: _PacedGeneratorWrapper | None = None
         if run_mode == "live":
@@ -562,6 +624,136 @@ def run_benchmark(
         conn.close()
 
 
+def rescore_benchmark(
+    input_json_path: Path,
+    *,
+    golden_path: Path = DEFAULT_GOLDEN_PATH,
+    output_json_path: Path | None = None,
+    output_md_path: Path | None = None,
+    max_rows: int = 100,
+    timeout_seconds: float = 5.0,
+) -> dict[str, Any]:
+    """Re-execute saved final_sql predictions offline using updated results_match rules."""
+    if not input_json_path.is_file():
+        raise FileNotFoundError(f"Benchmark JSON file not found: {input_json_path}")
+
+    with input_json_path.open("r", encoding="utf-8") as handle:
+        existing: dict[str, Any] = json.load(handle)
+
+    if not isinstance(existing, dict) or not isinstance(existing.get("modes"), dict):
+        raise ValueError(f"Invalid benchmark report structure in {input_json_path}")
+
+    resolved_json_out = output_json_path or input_json_path.with_name(
+        f"{input_json_path.stem}_rescored.json"
+    )
+    resolved_md_out = output_md_path or resolved_json_out.with_suffix(".md")
+
+    seed = int(existing.get("seed", 42))
+    golden_cases = load_json_dataset(golden_path)
+
+    conn = seed_database(":memory:", seed=seed)
+    assert isinstance(conn, duckdb.DuckDBPyConnection)
+
+    try:
+        guard = SQLGuard(max_rows=max_rows)
+        executor = SafeSQLExecutor(conn=conn, guard=guard, timeout_seconds=timeout_seconds)
+
+        gold_reference: dict[str, tuple[list[list[Any]], bool, float]] = {}
+        for item in golden_cases:
+            gold_sql = item["gold_sql"]
+            order_sensitive = is_order_sensitive(item)
+            tol = float_tolerance_for_sql(gold_sql)
+            gold_res = executor.execute(gold_sql)
+            gold_reference[item["id"]] = (gold_res.rows, order_sensitive, tol)
+
+        rescored = copy.deepcopy(existing)
+        modes_data: dict[str, dict[str, Any]] = rescored["modes"]
+
+        for mode_key in (m.value for m in BENCHMARK_MODES if m.value in modes_data):
+            mode_entry = modes_data[mode_key]
+            details: list[dict[str, Any]] = mode_entry.get("golden_details", [])
+            total_gold = len(details)
+
+            matched_count = 0
+            valid_sql_count = 0
+            by_difficulty: dict[str, dict[str, int]] = defaultdict(
+                lambda: {"total": 0, "matched": 0}
+            )
+
+            for detail in details:
+                qid = detail["id"]
+                diff = detail.get("difficulty", "unknown")
+                by_difficulty[diff]["total"] += 1
+
+                if qid not in gold_reference:
+                    raise KeyError(f"Golden question ID {qid!r} not found in {golden_path}")
+
+                gold_rows, order_sensitive, tol = gold_reference[qid]
+                final_sql = detail.get("final_sql")
+                prior_success = bool(detail.get("success", False))
+
+                matched = False
+                if prior_success and isinstance(final_sql, str) and final_sql.strip():
+                    try:
+                        pred_res = executor.execute(final_sql)
+                        valid_sql_count += 1
+                        matched = results_match(
+                            pred_res.rows,
+                            gold_rows,
+                            order_sensitive=order_sensitive,
+                            tol=tol,
+                        )
+                    except Exception:
+                        matched = False
+
+                if matched:
+                    matched_count += 1
+                    by_difficulty[diff]["matched"] += 1
+
+                detail["order_sensitive"] = order_sensitive
+                detail["float_tol"] = tol
+                detail["execution_match"] = matched
+
+            difficulty_breakdown: dict[str, dict[str, Any]] = {}
+            for diff_key in ("easy", "medium", "hard"):
+                stats = by_difficulty.get(diff_key, {"total": 0, "matched": 0})
+                d_total = stats["total"]
+                d_matched = stats["matched"]
+                difficulty_breakdown[diff_key] = {
+                    "total": d_total,
+                    "matched": d_matched,
+                    "accuracy": round(d_matched / d_total, 4) if d_total else 0.0,
+                }
+
+            mode_entry["golden_total"] = total_gold
+            mode_entry["execution_matches"] = matched_count
+            mode_entry["execution_accuracy"] = (
+                round(matched_count / total_gold, 4) if total_gold else 0.0
+            )
+            mode_entry["valid_sql_count"] = valid_sql_count
+            mode_entry["valid_sql_rate"] = (
+                round(valid_sql_count / total_gold, 4) if total_gold else 0.0
+            )
+            mode_entry["by_difficulty"] = difficulty_breakdown
+
+        rescored["rescored_from"] = str(input_json_path)
+        rescored["rescored_timestamp"] = datetime.now(tz=UTC).isoformat()
+
+        markdown_text = render_markdown_report(rescored)
+
+        resolved_json_out.parent.mkdir(parents=True, exist_ok=True)
+        with resolved_json_out.open("w", encoding="utf-8") as json_handle:
+            json.dump(rescored, json_handle, indent=2)
+
+        resolved_md_out.parent.mkdir(parents=True, exist_ok=True)
+        with resolved_md_out.open("w", encoding="utf-8") as md_handle:
+            md_handle.write(markdown_text)
+
+        return rescored
+    finally:
+        conn.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for 3-way Phase 2 benchmark."""
     settings = get_settings()
@@ -576,6 +768,16 @@ def main(argv: list[str] | None = None) -> int:
         choices=("offline", "live"),
         default="offline",
         help="Run deterministic offline benchmark or live Gemini benchmark (default: offline).",
+    )
+    parser.add_argument(
+        "--rescore",
+        type=Path,
+        default=None,
+        metavar="BENCHMARK_JSON",
+        help=(
+            "Re-execute saved final_sql predictions from an existing benchmark JSON offline "
+            "(zero API calls) and write refreshed JSON + Markdown reports."
+        ),
     )
     parser.add_argument(
         "--rpm",
@@ -607,20 +809,40 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--output-json",
         type=Path,
-        default=DEFAULT_JSON_OUTPUT_PATH,
+        default=None,
         help=f"Output JSON report path (default: {DEFAULT_JSON_OUTPUT_PATH}).",
     )
     parser.add_argument(
         "--output-md",
         type=Path,
-        default=DEFAULT_MD_OUTPUT_PATH,
+        default=None,
         help=f"Output Markdown report path (default: {DEFAULT_MD_OUTPUT_PATH}).",
     )
     args = parser.parse_args(argv)
 
+    if args.rescore is not None:
+        out_json = args.output_json or args.rescore.with_name(
+            f"{args.rescore.stem}_rescored.json"
+        )
+        out_md = args.output_md or out_json.with_suffix(".md")
+        report = rescore_benchmark(
+            args.rescore,
+            output_json_path=out_json,
+            output_md_path=out_md,
+            max_rows=settings.sql_max_rows,
+            timeout_seconds=settings.sql_timeout_seconds,
+        )
+        print(render_markdown_report(report))
+        print(f"Saved rescored JSON report to: {out_json}")
+        print(f"Saved rescored Markdown report to: {out_md}")
+        return 0
+
     semantic_path = args.semantic_layer
     if not semantic_path.is_absolute() and not semantic_path.exists():
         semantic_path = PROJECT_ROOT / semantic_path
+
+    out_json = args.output_json or DEFAULT_JSON_OUTPUT_PATH
+    out_md = args.output_md or DEFAULT_MD_OUTPUT_PATH
 
     report = run_benchmark(
         run_mode=args.mode,
@@ -630,13 +852,13 @@ def main(argv: list[str] | None = None) -> int:
         timeout_seconds=settings.sql_timeout_seconds,
         max_retries=args.max_retries,
         semantic_layer_path=semantic_path,
-        output_json_path=args.output_json,
-        output_md_path=args.output_md,
+        output_json_path=out_json,
+        output_md_path=out_md,
     )
 
     print(render_markdown_report(report))
-    print(f"Saved JSON report to: {args.output_json}")
-    print(f"Saved Markdown report to: {args.output_md}")
+    print(f"Saved JSON report to: {out_json}")
+    print(f"Saved Markdown report to: {out_md}")
     return 0
 
 

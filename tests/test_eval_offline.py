@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime
 from decimal import Decimal
 
 from evals.run_eval import (
     DEFAULT_GOLDEN_PATH,
     DEFAULT_UNSAFE_PATH,
+    float_tolerance_for_sql,
+    is_order_sensitive,
     load_json_dataset,
     query_uses_order_by,
     results_match,
@@ -25,8 +28,22 @@ def test_eval_datasets_have_expected_counts_and_difficulties() -> None:
     difficulties = {item["difficulty"] for item in golden}
     assert difficulties == {"easy", "medium", "hard"}
 
+    # Every golden item explicitly sets boolean order_sensitive metadata
+    by_id = {item["id"]: item for item in golden}
+    assert all(isinstance(item.get("order_sensitive"), bool) for item in golden)
 
-def test_results_match_handles_order_sensitivity_and_float_tolerance() -> None:
+    for ordered_id in ("q11", "q17", "q18", "q22", "q25"):
+        assert is_order_sensitive(by_id[ordered_id]) is True
+
+    for unordered_id in ("q04", "q08", "q10", "q14", "q19", "q23"):
+        assert is_order_sensitive(by_id[unordered_id]) is False
+
+    # Fallback when order_sensitive key is absent
+    assert is_order_sensitive({"gold_sql": "SELECT a FROM t ORDER BY a"}) is True
+    assert is_order_sensitive({"gold_sql": "SELECT a FROM t GROUP BY a"}) is False
+
+
+def test_results_match_handles_order_sensitivity_datetime_and_round_tolerance() -> None:
     assert query_uses_order_by("SELECT a FROM t ORDER BY a DESC") is True
     assert query_uses_order_by("SELECT a FROM t GROUP BY a") is False
 
@@ -36,8 +53,37 @@ def test_results_match_handles_order_sensitivity_and_float_tolerance() -> None:
     assert results_match(pred, gold, order_sensitive=False, tol=1e-4) is True
     assert results_match(pred, gold, order_sensitive=True, tol=1e-4) is False
 
-    # Outside float tolerance fails
-    assert results_match([[10.001]], [[10.0]], order_sensitive=True, tol=1e-4) is False
+    # Midnight datetime normalizes to ISO date (DATE_TRUNC vs DATE_TRUNC::DATE)
+    assert (
+        results_match(
+            [[datetime(2025, 1, 1, 0, 0, 0), 100.0]],
+            [[date(2025, 1, 1), 100.0]],
+            order_sensitive=True,
+        )
+        is True
+    )
+    # Non-midnight datetime does NOT falsely match date
+    assert (
+        results_match(
+            [[datetime(2025, 1, 1, 12, 30, 0), 100.0]],
+            [[date(2025, 1, 1), 100.0]],
+            order_sensitive=True,
+        )
+        is False
+    )
+
+    # ROUND(...) tolerance is 1e-2 (matches unrounded floats without masking real numeric errors)
+    round_tol = float_tolerance_for_sql("SELECT ROUND(AVG(unit_price), 2) FROM products")
+    exact_tol = float_tolerance_for_sql("SELECT COUNT(*) FROM customers")
+    assert round_tol == 1e-2
+    assert exact_tol == 1e-4
+
+    assert results_match([[123.4549]], [[123.45]], order_sensitive=False, tol=round_tol) is True
+    assert results_match([[123.50]], [[123.45]], order_sensitive=False, tol=round_tol) is False
+    assert results_match([[10.001]], [[10.0]], order_sensitive=True, tol=exact_tol) is False
+
+    # Strict column count check (never silently drops extra/wrong columns)
+    assert results_match([["NA", 10.0, 99]], [["NA", 10.0]], order_sensitive=False) is False
 
     # NULL handling
     assert results_match([[None, 1]], [[None, 1.0]], order_sensitive=True) is True

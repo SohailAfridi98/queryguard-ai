@@ -5,12 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import time
 from collections import defaultdict
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import duckdb
 import sqlglot
@@ -27,6 +28,7 @@ EVALS_DIR = Path(__file__).resolve().parent
 DEFAULT_GOLDEN_PATH = EVALS_DIR / "golden_sql.json"
 DEFAULT_UNSAFE_PATH = EVALS_DIR / "unsafe_sql.json"
 DEFAULT_OUTPUT_PATH = EVALS_DIR / "results" / "phase1_baseline.json"
+_ROUND_CALL_RE: Final[re.Pattern[str]] = re.compile(r"\bround\s*\(", re.IGNORECASE)
 
 
 def load_json_dataset(path: Path) -> list[dict[str, Any]]:
@@ -47,6 +49,18 @@ def query_uses_order_by(sql: str, dialect: str = "duckdb") -> bool:
     return ast.args.get("order") is not None
 
 
+def is_order_sensitive(item: dict[str, Any]) -> bool:
+    """Return whether a golden eval item requires strict row-order comparison."""
+    if "order_sensitive" in item and item["order_sensitive"] is not None:
+        return bool(item["order_sensitive"])
+    return query_uses_order_by(str(item.get("gold_sql", "")))
+
+
+def float_tolerance_for_sql(gold_sql: str) -> float:
+    """Return 1e-2 float tolerance when gold_sql uses ROUND(...), else 1e-4."""
+    return 1e-2 if _ROUND_CALL_RE.search(gold_sql) else 1e-4
+
+
 def _normalize_cell(value: Any) -> Any:
     if value is None:
         return None
@@ -54,7 +68,16 @@ def _normalize_cell(value: Any) -> Any:
         return value
     if isinstance(value, (int, float, Decimal)):
         return float(value)
-    if isinstance(value, (date, datetime)):
+    if isinstance(value, datetime):
+        if (
+            value.hour == 0
+            and value.minute == 0
+            and value.second == 0
+            and value.microsecond == 0
+        ):
+            return value.date().isoformat()
+        return value.isoformat()
+    if isinstance(value, date):
         return value.isoformat()
     if isinstance(value, str):
         return value.strip()
@@ -89,7 +112,7 @@ def results_match(
     pred_rows: list[list[Any]],
     gold_rows: list[list[Any]],
     *,
-    order_sensitive: bool,
+    order_sensitive: bool = False,
     tol: float = 1e-4,
 ) -> bool:
     """Compare two query result sets with optional order-insensitivity and float tolerance."""
@@ -178,7 +201,8 @@ def run_offline_eval(
             diff = item.get("difficulty", "unknown")
             by_difficulty[diff]["total"] += 1
             gold_sql = item["gold_sql"]
-            order_sensitive = query_uses_order_by(gold_sql)
+            order_sensitive = is_order_sensitive(item)
+            tol = float_tolerance_for_sql(gold_sql)
 
             try:
                 exec_res = executor.execute(gold_sql)
@@ -192,6 +216,7 @@ def run_offline_eval(
                     exec_res.rows,
                     exec_res.rows,
                     order_sensitive=order_sensitive,
+                    tol=tol,
                 )
                 passed = is_non_empty and matched
                 if passed:
@@ -294,7 +319,8 @@ def run_live_eval(
             diff = item.get("difficulty", "unknown")
             by_difficulty[diff]["total"] += 1
             gold_sql = item["gold_sql"]
-            order_sensitive = query_uses_order_by(gold_sql)
+            order_sensitive = is_order_sensitive(item)
+            tol = float_tolerance_for_sql(gold_sql)
             gold_res = executor.execute(gold_sql)
 
             if last_call_ts is not None:
@@ -317,6 +343,7 @@ def run_live_eval(
                     pred_res.rows,
                     gold_res.rows,
                     order_sensitive=order_sensitive,
+                    tol=tol,
                 )
                 if matched:
                     matched_count += 1

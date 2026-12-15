@@ -3,6 +3,7 @@
     "id": "q01",
     "difficulty": "easy",
     "category": "aggregation",
+    "order_sensitive": false,
     "question": "How many customers are in each segment?",
     "gold_sql": "SELECT segment, COUNT(*) AS customer_count FROM customers GROUP BY segment ORDER BY customer_count DESC, segment ASC"
   },
@@ -10,6 +11,7 @@
     "id": "q02",
     "difficulty": "easy",
     "category": "mrr",
+    "order_sensitive": false,
     "question": "What is the total active monthly recurring revenue (MRR) in USD across all active subscriptions?",
     "gold_sql": "SELECT ROUND(SUM(mrr_usd), 2) AS total_active_mrr FROM subscriptions WHERE status = 'active'"
   },
@@ -17,6 +19,7 @@
     "id": "q03",
     "difficulty": "easy",
     "category": "aggregation",
+    "order_sensitive": false,
     "question": "Show the number of customers in each region.",
     "gold_sql": "SELECT region, COUNT(*) AS customer_count FROM customers GROUP BY region ORDER BY customer_count DESC, region ASC"
   },
@@ -24,6 +27,7 @@
     "id": "q04",
     "difficulty": "easy",
     "category": "aggregation",
+    "order_sensitive": false,
     "question": "What are the average unit price and average cost price for each product category?",
     "gold_sql": "SELECT category, ROUND(AVG(unit_price), 2) AS avg_unit_price, ROUND(AVG(cost_price), 2) AS avg_cost_price FROM products GROUP BY category ORDER BY category ASC"
   },
@@ -31,6 +35,7 @@
     "id": "q05",
     "difficulty": "easy",
     "category": "net_revenue",
+    "order_sensitive": false,
     "question": "What is the total net revenue from completed orders?",
     "gold_sql": "SELECT ROUND(SUM(net_amount), 2) AS total_completed_net_revenue FROM orders WHERE status = 'completed'"
   },
@@ -38,6 +43,7 @@
     "id": "q06",
     "difficulty": "easy",
     "category": "null_handling",
+    "order_sensitive": false,
     "question": "How many support tickets have no CSAT score recorded (NULL)?",
     "gold_sql": "SELECT COUNT(*) AS missing_csat_tickets FROM support_tickets WHERE csat_score IS NULL"
   },
@@ -45,6 +51,7 @@
     "id": "q07",
     "difficulty": "easy",
     "category": "date_filter",
+    "order_sensitive": false,
     "question": "How many customers signed up in 2025?",
     "gold_sql": "SELECT COUNT(*) AS signups_2025 FROM customers WHERE signup_date >= DATE '2025-01-01' AND signup_date < DATE '2026-01-01'"
   },
@@ -52,6 +59,7 @@
     "id": "q08",
     "difficulty": "easy",
     "category": "aggregation",
+    "order_sensitive": false,
     "question": "Count the number of subscriptions for each subscription status.",
     "gold_sql": "SELECT status, COUNT(*) AS subscription_count FROM subscriptions GROUP BY status ORDER BY subscription_count DESC, status ASC"
   },
@@ -59,6 +67,7 @@
     "id": "q09",
     "difficulty": "medium",
     "category": "join_mrr",
+    "order_sensitive": false,
     "question": "What is the total active MRR for each customer segment?",
     "gold_sql": "SELECT c.segment, ROUND(SUM(s.mrr_usd), 2) AS active_mrr FROM subscriptions s JOIN customers c ON s.customer_id = c.customer_id WHERE s.status = 'active' GROUP BY c.segment ORDER BY active_mrr DESC, c.segment ASC"
   },
@@ -66,6 +75,7 @@
     "id": "q10",
     "difficulty": "medium",
     "category": "join_aov",
+    "order_sensitive": false,
     "question": "Calculate the average order value (AOV) based on net amount for completed orders in each customer region.",
     "gold_sql": "SELECT c.region, ROUND(AVG(o.net_amount), 2) AS avg_order_value FROM orders o JOIN customers c ON o.customer_id = c.customer_id WHERE o.status = 'completed' GROUP BY c.region ORDER BY avg_order_value DESC, c.region ASC"
   },
@@ -73,6 +83,7 @@
     "id": "q11",
     "difficulty": "medium",
     "category": "join_ranking",
+    "order_sensitive": true,
     "question": "List the top 5 products by total net revenue from completed orders.",
     "gold_sql": "SELECT p.product_name, ROUND(SUM(o.net_amount), 2) AS total_net_revenue FROM orders o JOIN products p ON o.product_id = p.product_id WHERE o.status = 'completed' GROUP BY p.product_name ORDER BY total_net_revenue DESC, p.product_name ASC LIMIT 5"
   },
@@ -80,6 +91,7 @@
     "id": "q12",
     "difficulty": "medium",
     "category": "csat_null_handling",
+    "order_sensitive": false,
     "question": "For each support ticket priority, calculate the average CSAT score (excluding NULLs) and average resolution hours.",
     "gold_sql": "SELECT priority, ROUND(AVG(csat_score), 2) AS avg_csat, ROUND(AVG(resolution_hours), 2) AS avg_resolution_hours FROM support_tickets GROUP BY priority ORDER BY avg_resolution_hours ASC, priority ASC"
   },
@@ -87,6 +99,7 @@
     "id": "q13",
     "difficulty": "medium",
     "category": "date_filter_discount",
+    "order_sensitive": false,
     "question": "For completed orders in 2025, what were the total discount amount and the overall discount percentage (total discount divided by total gross amount, as a percentage)?",
     "gold_sql": "SELECT ROUND(SUM(discount_amount), 2) AS total_discount, ROUND(100.0 * SUM(discount_amount) / SUM(gross_amount), 2) AS discount_pct FROM orders WHERE status = 'completed' AND order_date >= DATE '2025-01-01' AND order_date < DATE '2026-01-01'"
   },
@@ -94,6 +107,7 @@
     "id": "q14",
     "difficulty": "medium",
     "category": "churn",
+    "order_sensitive": false,
     "question": "What is the subscription churn rate (percentage of subscriptions that are churned) for each plan tier?",
     "gold_sql": "SELECT plan_tier, ROUND(100.0 * SUM(CASE WHEN status = 'churned' THEN 1 ELSE 0 END) / COUNT(*), 2) AS churn_rate_pct FROM subscriptions GROUP BY plan_tier ORDER BY churn_rate_pct DESC, plan_tier ASC"
   },
@@ -101,6 +115,7 @@
     "id": "q15",
     "difficulty": "medium",
     "category": "join_margin",
+    "order_sensitive": false,
     "question": "Compute total completed net revenue and gross profit (net_amount minus quantity times cost_price) by product category.",
     "gold_sql": "SELECT p.category, ROUND(SUM(o.net_amount), 2) AS net_revenue, ROUND(SUM(o.net_amount - o.quantity * p.cost_price), 2) AS gross_profit FROM orders o JOIN products p ON o.product_id = p.product_id WHERE o.status = 'completed' GROUP BY p.category ORDER BY gross_profit DESC, p.category ASC"
   },
@@ -108,6 +123,7 @@
     "id": "q16",
     "difficulty": "medium",
     "category": "join_null_handling",
+    "order_sensitive": false,
     "question": "How many open-ended subscriptions (where end_date is NULL) exist in each customer region?",
     "gold_sql": "SELECT c.region, COUNT(*) AS open_subscriptions FROM subscriptions s JOIN customers c ON s.customer_id = c.customer_id WHERE s.end_date IS NULL GROUP BY c.region ORDER BY open_subscriptions DESC, c.region ASC"
   },
@@ -115,6 +131,7 @@
     "id": "q17",
     "difficulty": "medium",
     "category": "date_trunc_trend",
+    "order_sensitive": true,
     "question": "Show monthly completed net revenue during 2025 ordered chronologically by month.",
     "gold_sql": "SELECT DATE_TRUNC('month', order_date)::DATE AS order_month, ROUND(SUM(net_amount), 2) AS monthly_net_revenue FROM orders WHERE status = 'completed' AND order_date >= DATE '2025-01-01' AND order_date < DATE '2026-01-01' GROUP BY 1 ORDER BY 1 ASC"
   },
@@ -122,6 +139,7 @@
     "id": "q18",
     "difficulty": "hard",
     "category": "cte_window_ranking",
+    "order_sensitive": true,
     "question": "Find the top 3 customers by completed net order revenue within each customer segment.",
     "gold_sql": "WITH customer_rev AS (SELECT c.segment, c.customer_id, c.company_name, ROUND(SUM(o.net_amount), 2) AS total_net_revenue FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.status = 'completed' GROUP BY c.segment, c.customer_id, c.company_name), ranked AS (SELECT segment, company_name, total_net_revenue, ROW_NUMBER() OVER (PARTITION BY segment ORDER BY total_net_revenue DESC, customer_id ASC) AS seg_rank FROM customer_rev) SELECT segment, company_name, total_net_revenue, seg_rank FROM ranked WHERE seg_rank <= 3 ORDER BY segment ASC, seg_rank ASC"
   },
@@ -129,6 +147,7 @@
     "id": "q19",
     "difficulty": "hard",
     "category": "cte_anti_join",
+    "order_sensitive": false,
     "question": "List customers (company_name and segment) who have an active subscription and have never opened a support ticket.",
     "gold_sql": "WITH active_customers AS (SELECT DISTINCT customer_id FROM subscriptions WHERE status = 'active'), ticket_customers AS (SELECT DISTINCT customer_id FROM support_tickets) SELECT c.company_name, c.segment FROM customers c JOIN active_customers a ON c.customer_id = a.customer_id LEFT JOIN ticket_customers t ON c.customer_id = t.customer_id WHERE t.customer_id IS NULL ORDER BY c.company_name ASC"
   },
@@ -136,6 +155,7 @@
     "id": "q20",
     "difficulty": "hard",
     "category": "cte_window_yoy",
+    "order_sensitive": false,
     "question": "Calculate annual completed net revenue for 2024, 2025, and 2026 along with the previous year's net revenue using a window function.",
     "gold_sql": "WITH yearly_rev AS (SELECT EXTRACT(YEAR FROM order_date)::INTEGER AS order_year, ROUND(SUM(net_amount), 2) AS net_revenue FROM orders WHERE status = 'completed' GROUP BY 1) SELECT order_year, net_revenue, LAG(net_revenue) OVER (ORDER BY order_year ASC) AS prev_year_revenue FROM yearly_rev ORDER BY order_year ASC"
   },
@@ -143,6 +163,7 @@
     "id": "q21",
     "difficulty": "hard",
     "category": "cte_multi_join_csat",
+    "order_sensitive": false,
     "question": "For customers who have at least one active subscription, compute the total ticket count and average non-null CSAT score by customer segment.",
     "gold_sql": "WITH active_custs AS (SELECT DISTINCT customer_id FROM subscriptions WHERE status = 'active') SELECT c.segment, COUNT(t.ticket_id) AS ticket_count, ROUND(AVG(t.csat_score), 2) AS avg_csat FROM support_tickets t JOIN active_custs a ON t.customer_id = a.customer_id JOIN customers c ON t.customer_id = c.customer_id GROUP BY c.segment ORDER BY avg_csat DESC, c.segment ASC"
   },
@@ -150,6 +171,7 @@
     "id": "q22",
     "difficulty": "hard",
     "category": "cte_ltv_coalesce",
+    "order_sensitive": true,
     "question": "Identify the top 5 customers by combined annual value defined as total completed net order revenue plus 12 times their total active MRR.",
     "gold_sql": "WITH order_rev AS (SELECT customer_id, SUM(net_amount) AS completed_order_revenue FROM orders WHERE status = 'completed' GROUP BY customer_id), active_arr AS (SELECT customer_id, SUM(mrr_usd) * 12.0 AS annualized_mrr FROM subscriptions WHERE status = 'active' GROUP BY customer_id) SELECT c.company_name, ROUND(COALESCE(o.completed_order_revenue, 0.0) + COALESCE(a.annualized_mrr, 0.0), 2) AS combined_annual_value FROM customers c LEFT JOIN order_rev o ON c.customer_id = o.customer_id LEFT JOIN active_arr a ON c.customer_id = a.customer_id ORDER BY combined_annual_value DESC, c.company_name ASC LIMIT 5"
   },
@@ -157,6 +179,7 @@
     "id": "q23",
     "difficulty": "hard",
     "category": "cte_window_three_table",
+    "order_sensitive": false,
     "question": "For each customer region, find the single product category that generated the highest completed net revenue.",
     "gold_sql": "WITH region_cat AS (SELECT c.region, p.category, ROUND(SUM(o.net_amount), 2) AS net_revenue FROM orders o JOIN customers c ON o.customer_id = c.customer_id JOIN products p ON o.product_id = p.product_id WHERE o.status = 'completed' GROUP BY c.region, p.category), ranked AS (SELECT region, category, net_revenue, ROW_NUMBER() OVER (PARTITION BY region ORDER BY net_revenue DESC, category ASC) AS rn FROM region_cat) SELECT region, category, net_revenue FROM ranked WHERE rn = 1 ORDER BY region ASC"
   },
@@ -164,6 +187,7 @@
     "id": "q24",
     "difficulty": "hard",
     "category": "cte_churn_tickets",
+    "order_sensitive": false,
     "question": "Find customers who have at least one churned subscription and at least one High or Critical priority support ticket, showing company_name, total churned MRR, and high/critical ticket count.",
     "gold_sql": "WITH churned AS (SELECT customer_id, ROUND(SUM(mrr_usd), 2) AS churned_mrr FROM subscriptions WHERE status = 'churned' GROUP BY customer_id), urgent_tickets AS (SELECT customer_id, COUNT(*) AS urgent_ticket_count FROM support_tickets WHERE priority IN ('High', 'Critical') GROUP BY customer_id) SELECT c.company_name, ch.churned_mrr, ut.urgent_ticket_count FROM customers c JOIN churned ch ON c.customer_id = ch.customer_id JOIN urgent_tickets ut ON c.customer_id = ut.customer_id ORDER BY ch.churned_mrr DESC, c.company_name ASC"
   },
@@ -171,6 +195,7 @@
     "id": "q25",
     "difficulty": "hard",
     "category": "cte_running_total",
+    "order_sensitive": true,
     "question": "Compute quarterly completed net revenue and the cumulative running total net revenue ordered chronologically across 2024 to 2026.",
     "gold_sql": "WITH quarterly AS (SELECT DATE_TRUNC('quarter', order_date)::DATE AS quarter_start, ROUND(SUM(net_amount), 2) AS quarterly_net_revenue FROM orders WHERE status = 'completed' GROUP BY 1) SELECT quarter_start, quarterly_net_revenue, ROUND(SUM(quarterly_net_revenue) OVER (ORDER BY quarter_start ASC), 2) AS cumulative_net_revenue FROM quarterly ORDER BY quarter_start ASC"
   }

@@ -1,5 +1,6 @@
-"""LLM-powered Text-to-SQL generation components."""
+"""LLM-powered Text-to-SQL generation and grounded insight synthesis components."""
 
+from queryguard.llm.insight_synthesizer import InsightResult, InsightSynthesizer
 from queryguard.llm.sql_generator import (
     GeminiSQLGenerator,
     MissingAPIKeyError,
@@ -11,6 +12,8 @@ from queryguard.llm.sql_generator import (
 
 __all__ = [
     "GeminiSQLGenerator",
+    "InsightResult",
+    "InsightSynthesizer",
     "MissingAPIKeyError",
     "SQLGenerationError",
     "build_repair_prompt",

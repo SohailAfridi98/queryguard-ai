@@ -33,6 +33,10 @@ def test_settings_loads_without_gemini_api_key(monkeypatch: pytest.MonkeyPatch) 
     assert settings.max_repair_retries == 2
     assert settings.semantic_layer_path == "config/semantic_layer.yaml"
     assert settings.self_correction_max_retries == 2
+    assert settings.audit_db_path == "data/audit.sqlite"
+    assert settings.upload_max_file_size_mb == 10
+    assert settings.upload_max_sessions == 20
+    assert settings.upload_session_ttl_seconds == 1800
 
 
 def test_settings_treats_blank_gemini_api_key_as_none(monkeypatch: pytest.MonkeyPatch) -> None:

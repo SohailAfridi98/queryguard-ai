@@ -1,5 +1,6 @@
-"""Query orchestration pipelines for baseline, semantic, and self-correcting modes."""
+"""Query orchestration pipelines and unified analytics service."""
 
+from queryguard.pipeline.analytics_service import AnalyticsResponse, AnalyticsService
 from queryguard.pipeline.query_pipeline import (
     AttemptRecord,
     PipelineMode,
@@ -9,6 +10,8 @@ from queryguard.pipeline.query_pipeline import (
 )
 
 __all__ = [
+    "AnalyticsResponse",
+    "AnalyticsService",
     "AttemptRecord",
     "PipelineMode",
     "PipelineResult",

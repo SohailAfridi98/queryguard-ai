@@ -37,6 +37,12 @@ class Settings(BaseSettings):
     semantic_layer_path: str = "config/semantic_layer.yaml"
     self_correction_max_retries: int = 2
 
+    # Audit log & ad-hoc upload session settings
+    audit_db_path: str = "data/audit.sqlite"
+    upload_max_file_size_mb: int = 10
+    upload_max_sessions: int = 20
+    upload_session_ttl_seconds: int = 1800
+
     # Legacy / Phase 0 compatibility settings
     max_sql_rows: int = 500
     query_timeout_seconds: int = 10

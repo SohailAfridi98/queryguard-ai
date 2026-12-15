@@ -10,8 +10,14 @@ __all__ = [
     "QueryTimeoutError",
     "SafeSQLExecutor",
     "SchemaCatalog",
+    "SessionNotFoundError",
     "TableInfo",
+    "UploadSession",
+    "UploadSessionInfo",
+    "UploadSessionManager",
+    "UploadValidationError",
     "introspect_schema",
+    "sanitize_table_name",
     "seed_connection",
     "seed_database",
 ]
@@ -30,4 +36,15 @@ def __getattr__(name: str) -> Any:
         from queryguard.db import seed
 
         return getattr(seed, name)
+    if name in (
+        "SessionNotFoundError",
+        "UploadSession",
+        "UploadSessionInfo",
+        "UploadSessionManager",
+        "UploadValidationError",
+        "sanitize_table_name",
+    ):
+        from queryguard.db import session_manager
+
+        return getattr(session_manager, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

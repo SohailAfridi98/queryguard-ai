@@ -31,6 +31,8 @@ def test_settings_loads_without_gemini_api_key(monkeypatch: pytest.MonkeyPatch) 
     assert settings.max_sql_rows == 500
     assert settings.query_timeout_seconds == 10
     assert settings.max_repair_retries == 2
+    assert settings.semantic_layer_path == "config/semantic_layer.yaml"
+    assert settings.self_correction_max_retries == 2
 
 
 def test_settings_treats_blank_gemini_api_key_as_none(monkeypatch: pytest.MonkeyPatch) -> None:

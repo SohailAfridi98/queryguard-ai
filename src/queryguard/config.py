@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     gemini_max_retries: int = 3
     gemini_retry_base_delay: float = 1.0
 
+    # Semantic layer & self-correction settings
+    semantic_layer_path: str = "config/semantic_layer.yaml"
+    self_correction_max_retries: int = 2
+
     # Legacy / Phase 0 compatibility settings
     max_sql_rows: int = 500
     query_timeout_seconds: int = 10

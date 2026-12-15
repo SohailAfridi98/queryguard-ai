@@ -1,0 +1,193 @@
+version: "1.0"
+
+metrics:
+  - name: mrr
+    display_name: "Monthly Recurring Revenue (MRR)"
+    description: "Total active monthly recurring revenue in USD across active subscriptions."
+    sql_formula: "SUM(subscriptions.mrr_usd)"
+    tables:
+      - subscriptions
+    filters:
+      - "subscriptions.status = 'active'"
+    synonyms:
+      - mrr
+      - monthly recurring revenue
+      - active mrr
+      - recurring revenue
+      - subscription revenue
+      - monthly subscription revenue
+
+  - name: arr
+    display_name: "Annual Recurring Revenue (ARR)"
+    description: "Annualized recurring revenue defined as 12 times active monthly recurring revenue (MRR)."
+    sql_formula: "SUM(subscriptions.mrr_usd) * 12"
+    tables:
+      - subscriptions
+    filters:
+      - "subscriptions.status = 'active'"
+    synonyms:
+      - arr
+      - annual recurring revenue
+      - annualized mrr
+      - annualized recurring revenue
+      - annual subscription revenue
+      - combined annual value
+
+  - name: churn_rate
+    display_name: "Subscription Churn Rate"
+    description: "Percentage of total subscriptions that have status 'churned'."
+    sql_formula: "100.0 * SUM(CASE WHEN subscriptions.status = 'churned' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0)"
+    tables:
+      - subscriptions
+    filters: []
+    synonyms:
+      - churn rate
+      - subscription churn
+      - subscription churn rate
+      - churned rate
+      - churn percentage
+      - attrition rate
+      - cancellation rate
+
+  - name: net_revenue
+    display_name: "Net Revenue"
+    description: "Total net order revenue from completed orders after discounts."
+    sql_formula: "SUM(orders.net_amount)"
+    tables:
+      - orders
+    filters:
+      - "orders.status = 'completed'"
+    synonyms:
+      - net revenue
+      - completed net revenue
+      - net order revenue
+      - order revenue
+      - net sales
+      - completed order revenue
+      - net amount
+
+  - name: gross_revenue
+    display_name: "Gross Revenue"
+    description: "Total gross order revenue from completed orders before discounts."
+    sql_formula: "SUM(orders.gross_amount)"
+    tables:
+      - orders
+    filters:
+      - "orders.status = 'completed'"
+    synonyms:
+      - gross revenue
+      - gross sales
+      - gross order revenue
+      - gross amount
+      - total gross amount
+      - pre-discount revenue
+
+  - name: gross_margin
+    display_name: "Gross Margin"
+    description: "Total gross profit from completed orders computed as net_amount minus quantity times product cost_price."
+    sql_formula: "SUM(orders.net_amount - orders.quantity * products.cost_price)"
+    tables:
+      - orders
+      - products
+    filters:
+      - "orders.status = 'completed'"
+    synonyms:
+      - gross margin
+      - gross profit
+      - product margin
+      - profit margin
+      - total profit
+      - margin
+
+  - name: aov
+    display_name: "Average Order Value (AOV)"
+    description: "Average net order amount across completed orders."
+    sql_formula: "AVG(orders.net_amount)"
+    tables:
+      - orders
+    filters:
+      - "orders.status = 'completed'"
+    synonyms:
+      - aov
+      - average order value
+      - avg order value
+      - mean order value
+      - average order amount
+      - order value
+
+  - name: refund_rate
+    display_name: "Order Refund Rate"
+    description: "Percentage of total orders that have status 'refunded'."
+    sql_formula: "100.0 * SUM(CASE WHEN orders.status = 'refunded' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0)"
+    tables:
+      - orders
+    filters: []
+    synonyms:
+      - refund rate
+      - refunded rate
+      - refund percentage
+      - order refund rate
+      - return rate
+      - refunded orders
+
+  - name: avg_csat
+    display_name: "Average CSAT Score"
+    description: "Average customer satisfaction (CSAT) score across support tickets with a recorded non-NULL CSAT score."
+    sql_formula: "AVG(support_tickets.csat_score)"
+    tables:
+      - support_tickets
+    filters:
+      - "support_tickets.csat_score IS NOT NULL"
+    synonyms:
+      - avg csat
+      - average csat
+      - csat
+      - csat score
+      - customer satisfaction
+      - satisfaction score
+
+  - name: avg_resolution_hours
+    display_name: "Average Ticket Resolution Hours"
+    description: "Average number of hours taken to resolve support tickets."
+    sql_formula: "AVG(support_tickets.resolution_hours)"
+    tables:
+      - support_tickets
+    filters: []
+    synonyms:
+      - avg resolution hours
+      - average resolution hours
+      - resolution hours
+      - resolution time
+      - average resolution time
+      - mean time to resolve
+      - mttr
+      - ticket resolution time
+
+joins:
+  - left_table: subscriptions
+    left_column: customer_id
+    right_table: customers
+    right_column: customer_id
+    relationship: many_to_one
+    description: "Links each subscription to its owning customer account."
+
+  - left_table: orders
+    left_column: customer_id
+    right_table: customers
+    right_column: customer_id
+    relationship: many_to_one
+    description: "Links each order to the customer who placed it."
+
+  - left_table: orders
+    left_column: product_id
+    right_table: products
+    right_column: product_id
+    relationship: many_to_one
+    description: "Links each order line to the purchased product."
+
+  - left_table: support_tickets
+    left_column: customer_id
+    right_table: customers
+    right_column: customer_id
+    relationship: many_to_one
+    description: "Links each support ticket to the customer who opened it."

@@ -156,3 +156,33 @@ def test_generate_sql_does_not_retry_non_retryable_errors_or_empty_output() -> N
     empty_gen = GeminiSQLGenerator(settings=Settings(_env_file=None), client=empty_client)
     with pytest.raises(SQLGenerationError):
         empty_gen.generate_sql("Count orders", "CREATE TABLE orders (order_id INT);")
+
+
+def test_repair_sql_strips_fences_and_retries_on_429() -> None:
+    fake_client = _FakeGenAIClient(
+        [
+            _RateLimitError("429 RESOURCE_EXHAUSTED", code=429),
+            "```sql\nSELECT SUM(mrr_usd) FROM subscriptions WHERE status = 'active'\n```",
+        ]
+    )
+    sleeps: list[float] = []
+    settings = Settings(_env_file=None, gemini_max_retries=2, gemini_retry_base_delay=0.25)
+    generator = GeminiSQLGenerator(
+        settings=settings,
+        client=fake_client,
+        sleep_fn=sleeps.append,
+    )
+
+    repaired = generator.repair_sql(
+        question="What is total active MRR?",
+        schema_context="CREATE TABLE subscriptions (mrr_usd DOUBLE, status VARCHAR);",
+        failed_sql="SELECT SUM(mrr) FROM subscriptions",
+        error_message='Binder Error: Referenced column "mrr" not found in FROM clause!',
+    )
+
+    assert repaired == "SELECT SUM(mrr_usd) FROM subscriptions WHERE status = 'active'"
+    assert len(fake_client.models.calls) == 2
+    assert sleeps == [0.25]
+    prompt_sent = fake_client.models.calls[0]["contents"]
+    assert "SELECT SUM(mrr) FROM subscriptions" in prompt_sent
+    assert 'Referenced column "mrr" not found' in prompt_sent

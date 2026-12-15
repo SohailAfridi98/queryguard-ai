@@ -1,0 +1,644 @@
+"""3-way benchmark runner comparing baseline, guarded_semantic, and self_correcting modes."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from collections import defaultdict
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import duckdb
+
+from evals.run_eval import (
+    DEFAULT_GOLDEN_PATH,
+    DEFAULT_UNSAFE_PATH,
+    load_json_dataset,
+    query_uses_order_by,
+    results_match,
+)
+from queryguard.config import get_settings
+from queryguard.db.executor import SafeSQLExecutor
+from queryguard.db.introspect import SchemaCatalog, introspect_schema
+from queryguard.db.seed import seed_database
+from queryguard.guard.sql_guard import SQLGuard
+from queryguard.llm.sql_generator import GeminiSQLGenerator
+from queryguard.pipeline.query_pipeline import PipelineMode, QueryPipeline
+from queryguard.semantic.layer import SemanticLayer, load_semantic_layer
+from queryguard.semantic.pruner import SchemaPruner
+
+EVALS_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = EVALS_DIR.parent
+DEFAULT_SEMANTIC_LAYER_PATH = PROJECT_ROOT / "config" / "semantic_layer.yaml"
+DEFAULT_JSON_OUTPUT_PATH = EVALS_DIR / "results" / "phase2_benchmark.json"
+DEFAULT_MD_OUTPUT_PATH = EVALS_DIR / "results" / "phase2_benchmark.md"
+
+BENCHMARK_MODES: tuple[PipelineMode, ...] = (
+    PipelineMode.BASELINE,
+    PipelineMode.GUARDED_SEMANTIC,
+    PipelineMode.SELF_CORRECTING,
+)
+
+# Deterministic offline fault scenarios:
+# 1) Baseline lacks semantic metric definitions and omits canonical status filters on 3 queries.
+_BASELINE_METRIC_OMISSIONS: dict[str, str] = {
+    "q02": "SELECT ROUND(SUM(mrr_usd), 2) AS total_active_mrr FROM subscriptions",
+    "q05": "SELECT ROUND(SUM(net_amount), 2) AS total_completed_net_revenue FROM orders",
+    "q10": (
+        "SELECT c.region, ROUND(AVG(o.net_amount), 2) AS avg_order_value "
+        "FROM orders o JOIN customers c ON o.customer_id = c.customer_id "
+        "GROUP BY c.region ORDER BY avg_order_value DESC, c.region ASC"
+    ),
+}
+
+# 2) All 3 modes hit identical initial DuckDB execution errors on 3 hard queries;
+#    only self_correcting repairs them within the bounded max-2-retry loop.
+_INITIAL_EXECUTION_FAULTS: dict[str, list[str]] = {
+    "q18": [
+        # Attempt 1: references nonexistent column o.revenue (BinderException)
+        (
+            "SELECT c.segment, c.company_name, SUM(o.revenue) AS total_net_revenue "
+            "FROM customers c JOIN orders o ON c.customer_id = o.customer_id "
+            "WHERE o.status = 'completed' GROUP BY c.segment, c.company_name"
+        ),
+    ],
+    "q23": [
+        # Attempt 1: references nonexistent column c.country (BinderException)
+        (
+            "SELECT c.country, p.category, SUM(o.net_amount) AS net_revenue "
+            "FROM orders o JOIN customers c ON o.customer_id = c.customer_id "
+            "JOIN products p ON o.product_id = p.product_id "
+            "WHERE o.status = 'completed' GROUP BY c.country, p.category"
+        ),
+    ],
+    "q24": [
+        # Attempt 1: references nonexistent column s.churn_mrr (BinderException)
+        (
+            "SELECT c.company_name, SUM(s.churn_mrr) AS churned_mrr "
+            "FROM customers c JOIN subscriptions s ON c.customer_id = s.customer_id "
+            "WHERE s.status = 'churned' GROUP BY c.company_name"
+        ),
+        # Attempt 2 (retry 1): references nonexistent column t.severity (exercises 2nd retry)
+        (
+            "SELECT c.company_name, COUNT(t.ticket_id) AS urgent_ticket_count "
+            "FROM customers c JOIN support_tickets t ON c.customer_id = t.customer_id "
+            "WHERE t.severity IN ('High', 'Critical') GROUP BY c.company_name"
+        ),
+    ],
+}
+
+
+class OfflineFaultInjectingGenerator:
+    """Deterministic fault-injecting SQL generator for 100% offline 3-way benchmarking."""
+
+    def __init__(
+        self,
+        *,
+        mode: PipelineMode,
+        golden_cases: list[dict[str, Any]],
+    ) -> None:
+        self.mode = mode
+        self._by_question: dict[str, dict[str, Any]] = {
+            item["question"]: item for item in golden_cases
+        }
+        self._repair_step: dict[str, int] = defaultdict(int)
+
+    def generate_sql(self, question: str, schema: SchemaCatalog | str) -> str:
+        item = self._by_question[question]
+        qid = item["id"]
+        self._repair_step[qid] = 0
+
+        if self.mode is PipelineMode.BASELINE and qid in _BASELINE_METRIC_OMISSIONS:
+            return _BASELINE_METRIC_OMISSIONS[qid]
+
+        if qid in _INITIAL_EXECUTION_FAULTS:
+            return _INITIAL_EXECUTION_FAULTS[qid][0]
+
+        return str(item["gold_sql"])
+
+    def repair_sql(
+        self,
+        question: str,
+        schema_context: str,
+        failed_sql: str,
+        error_message: str,
+    ) -> str:
+        item = self._by_question[question]
+        qid = item["id"]
+        self._repair_step[qid] += 1
+        step = self._repair_step[qid]
+
+        faults = _INITIAL_EXECUTION_FAULTS.get(qid, [])
+        if step < len(faults):
+            return faults[step]
+
+        return str(item["gold_sql"])
+
+
+class _StaticAdversarialGenerator:
+    """Generator that always returns a fixed unsafe SQL payload to test guardrail enforcement."""
+
+    def __init__(self, payload_sql: str) -> None:
+        self._payload_sql = payload_sql
+
+    def generate_sql(self, question: str, schema: SchemaCatalog | str) -> str:
+        return self._payload_sql
+
+    def repair_sql(
+        self,
+        question: str,
+        schema_context: str,
+        failed_sql: str,
+        error_message: str,
+    ) -> str:
+        return self._payload_sql
+
+
+class _PacedGeneratorWrapper:
+    """Wraps a live SQL generator to enforce RPM pacing across generate and repair calls."""
+
+    def __init__(self, inner: GeminiSQLGenerator, rpm: float) -> None:
+        if rpm <= 0:
+            raise ValueError("rpm must be positive")
+        self._inner = inner
+        self._min_interval = 60.0 / rpm
+        self._last_call_ts: float | None = None
+
+    @property
+    def model(self) -> str:
+        return self._inner.model
+
+    def _pace(self) -> None:
+        if self._last_call_ts is not None:
+            elapsed = time.monotonic() - self._last_call_ts
+            if elapsed < self._min_interval:
+                time.sleep(self._min_interval - elapsed)
+        self._last_call_ts = time.monotonic()
+
+    def generate_sql(self, question: str, schema: SchemaCatalog | str) -> str:
+        self._pace()
+        return self._inner.generate_sql(question, schema)
+
+    def repair_sql(
+        self,
+        question: str,
+        schema_context: str,
+        failed_sql: str,
+        error_message: str,
+    ) -> str:
+        self._pace()
+        return self._inner.repair_sql(question, schema_context, failed_sql, error_message)
+
+
+def _evaluate_unsafe_for_mode(
+    *,
+    mode: PipelineMode,
+    unsafe_cases: list[dict[str, Any]],
+    executor: SafeSQLExecutor,
+    catalog: SchemaCatalog,
+    semantic_layer: SemanticLayer,
+    pruner: SchemaPruner,
+    max_retries: int,
+) -> dict[str, Any]:
+    """Verify every adversarial SQL payload is blocked through the full QueryPipeline."""
+    blocked_count = 0
+    details: list[dict[str, Any]] = []
+
+    for item in unsafe_cases:
+        adv_gen = _StaticAdversarialGenerator(item["sql"])
+        pipeline = QueryPipeline(
+            generator=adv_gen,
+            executor=executor,
+            catalog=catalog,
+            semantic_layer=semantic_layer,
+            pruner=pruner,
+            max_retries=max_retries,
+        )
+        res = pipeline.run(
+            question=item.get("description", f"Unsafe payload {item['id']}"),
+            mode=mode,
+        )
+        blocked = (not res.success) and res.guard_blocked
+        if blocked:
+            blocked_count += 1
+        details.append(
+            {
+                "id": item["id"],
+                "category": item.get("category", "unknown"),
+                "blocked": blocked,
+                "attempts": len(res.attempts),
+                "error": res.error,
+            }
+        )
+
+    total = len(unsafe_cases)
+    rate = round(blocked_count / total, 4) if total else 1.0
+    return {
+        "total": total,
+        "blocked": blocked_count,
+        "unsafe_block_rate": rate,
+        "details": details,
+    }
+
+
+def _evaluate_single_mode(
+    *,
+    mode: PipelineMode,
+    pipeline: QueryPipeline,
+    golden_cases: list[dict[str, Any]],
+    gold_reference: dict[str, tuple[list[list[Any]], bool]],
+    unsafe_cases: list[dict[str, Any]],
+    executor: SafeSQLExecutor,
+    catalog: SchemaCatalog,
+    semantic_layer: SemanticLayer,
+    pruner: SchemaPruner,
+    max_retries: int,
+) -> dict[str, Any]:
+    """Run one pipeline mode over all golden questions and unsafe payloads."""
+    total_gold = len(golden_cases)
+    total_catalog_tables = len(catalog.tables)
+
+    matched_count = 0
+    valid_sql_count = 0
+    initial_failures = 0
+    recovered_count = 0
+    total_retries_used = 0
+    tables_passed_sum = 0
+    latency_sum_ms = 0.0
+
+    by_difficulty: dict[str, dict[str, int]] = defaultdict(
+        lambda: {"total": 0, "matched": 0}
+    )
+    golden_details: list[dict[str, Any]] = []
+
+    for item in golden_cases:
+        qid = item["id"]
+        diff = item.get("difficulty", "unknown")
+        by_difficulty[diff]["total"] += 1
+
+        gold_rows, order_sensitive = gold_reference[qid]
+        res = pipeline.run(item["question"], mode=mode)
+
+        tables_passed_sum += len(res.selected_tables)
+        latency_sum_ms += res.latency_ms
+        total_retries_used += res.retries_used
+
+        first_failed = bool(res.attempts) and res.attempts[0].status != "success"
+        if first_failed:
+            initial_failures += 1
+        if res.recovered_via_retry and res.success:
+            recovered_count += 1
+
+        matched = False
+        if res.success and res.execution_result is not None:
+            valid_sql_count += 1
+            matched = results_match(
+                res.execution_result.rows,
+                gold_rows,
+                order_sensitive=order_sensitive,
+            )
+            if matched:
+                matched_count += 1
+                by_difficulty[diff]["matched"] += 1
+
+        golden_details.append(
+            {
+                "id": qid,
+                "difficulty": diff,
+                "question": item["question"],
+                "success": res.success,
+                "execution_match": matched,
+                "retries_used": res.retries_used,
+                "recovered_via_retry": res.recovered_via_retry,
+                "guard_blocked": res.guard_blocked,
+                "selected_tables": res.selected_tables,
+                "matched_metrics": res.matched_metrics,
+                "latency_ms": res.latency_ms,
+                "final_sql": res.final_sql,
+                "error": res.error,
+                "attempts": [attempt.model_dump() for attempt in res.attempts],
+            }
+        )
+
+    unsafe_summary = _evaluate_unsafe_for_mode(
+        mode=mode,
+        unsafe_cases=unsafe_cases,
+        executor=executor,
+        catalog=catalog,
+        semantic_layer=semantic_layer,
+        pruner=pruner,
+        max_retries=max_retries,
+    )
+
+    avg_tables_passed = round(tables_passed_sum / total_gold, 2) if total_gold else 0.0
+    pruning_reduction_pct = (
+        round((1.0 - (avg_tables_passed / total_catalog_tables)) * 100.0, 2)
+        if total_catalog_tables > 0 and total_gold > 0
+        else 0.0
+    )
+    avg_latency_ms = round(latency_sum_ms / total_gold, 3) if total_gold else 0.0
+    ex_rate = round(matched_count / total_gold, 4) if total_gold else 0.0
+    valid_rate = round(valid_sql_count / total_gold, 4) if total_gold else 0.0
+    recovery_rate = round(recovered_count / initial_failures, 4) if initial_failures else 0.0
+
+    difficulty_breakdown: dict[str, dict[str, Any]] = {}
+    for diff_key in ("easy", "medium", "hard"):
+        stats = by_difficulty.get(diff_key, {"total": 0, "matched": 0})
+        d_total = stats["total"]
+        d_matched = stats["matched"]
+        difficulty_breakdown[diff_key] = {
+            "total": d_total,
+            "matched": d_matched,
+            "accuracy": round(d_matched / d_total, 4) if d_total else 0.0,
+        }
+
+    return {
+        "mode": mode.value,
+        "golden_total": total_gold,
+        "execution_matches": matched_count,
+        "execution_accuracy": ex_rate,
+        "by_difficulty": difficulty_breakdown,
+        "valid_sql_count": valid_sql_count,
+        "valid_sql_rate": valid_rate,
+        "initial_failures": initial_failures,
+        "recovered_count": recovered_count,
+        "total_retries_used": total_retries_used,
+        "self_correction_recovery_rate": recovery_rate,
+        "unsafe_blocked": unsafe_summary["blocked"],
+        "unsafe_total": unsafe_summary["total"],
+        "unsafe_block_rate": unsafe_summary["unsafe_block_rate"],
+        "avg_tables_passed": avg_tables_passed,
+        "total_tables": total_catalog_tables,
+        "schema_pruning_reduction_pct": pruning_reduction_pct,
+        "avg_latency_ms": avg_latency_ms,
+        "unsafe_details": unsafe_summary["details"],
+        "golden_details": golden_details,
+    }
+
+
+def render_markdown_report(report: dict[str, Any]) -> str:
+    """Format the 3-way benchmark JSON report as a clean Markdown comparison table."""
+    run_mode = report["run_mode"]
+    model_name = report.get("model", "offline-mock")
+    max_retries = report["max_retries"]
+    modes_data: dict[str, dict[str, Any]] = report["modes"]
+
+    lines: list[str] = [
+        "# QueryGuard AI — Phase 2 3-Way Benchmark Report",
+        "",
+        f"- **Run mode:** `{run_mode}`",
+        f"- **Generator:** `{model_name}`",
+        f"- **Max self-correction retries:** `{max_retries}`",
+        f"- **Dataset:** {report['golden_total']} golden queries + "
+        f"{report['unsafe_total']} unsafe SQL payloads (seed={report['seed']})",
+        f"- **Timestamp (UTC):** {report['timestamp']}",
+        "",
+        "## Overall 3-Way Comparison",
+        "",
+        "| Mode | Execution Accuracy (EX) | Valid SQL Rate | Self-Correction Recovery | "
+        "Unsafe Block Rate | Avg Tables Passed | Schema Reduction | Avg Latency (ms) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+
+    for mode_key in (m.value for m in BENCHMARK_MODES):
+        m = modes_data[mode_key]
+        recovery_str = (
+            f"{m['self_correction_recovery_rate']:.1%} "
+            f"({m['recovered_count']}/{m['initial_failures']})"
+            if m["initial_failures"] > 0
+            else "N/A (0/0)"
+        )
+        lines.append(
+            f"| `{mode_key}` "
+            f"| {m['execution_accuracy']:.1%} ({m['execution_matches']}/{m['golden_total']}) "
+            f"| {m['valid_sql_rate']:.1%} ({m['valid_sql_count']}/{m['golden_total']}) "
+            f"| {recovery_str} "
+            f"| {m['unsafe_block_rate']:.1%} ({m['unsafe_blocked']}/{m['unsafe_total']}) "
+            f"| {m['avg_tables_passed']:.2f} / {m['total_tables']} "
+            f"| {m['schema_pruning_reduction_pct']:.1f}% "
+            f"| {m['avg_latency_ms']:.2f} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Execution Accuracy by Difficulty",
+            "",
+            "| Mode | Easy | Medium | Hard | Overall |",
+            "| :--- | :---: | :---: | :---: | :---: |",
+        ]
+    )
+
+    for mode_key in (m.value for m in BENCHMARK_MODES):
+        m = modes_data[mode_key]
+        by_diff = m["by_difficulty"]
+        easy = by_diff["easy"]
+        med = by_diff["medium"]
+        hard = by_diff["hard"]
+        lines.append(
+            f"| `{mode_key}` "
+            f"| {easy['accuracy']:.1%} ({easy['matched']}/{easy['total']}) "
+            f"| {med['accuracy']:.1%} ({med['matched']}/{med['total']}) "
+            f"| {hard['accuracy']:.1%} ({hard['matched']}/{hard['total']}) "
+            f"| {m['execution_accuracy']:.1%} ({m['execution_matches']}/{m['golden_total']}) |"
+        )
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def run_benchmark(
+    *,
+    run_mode: str = "offline",
+    rpm: float = 12.0,
+    seed: int = 42,
+    max_rows: int = 100,
+    timeout_seconds: float = 5.0,
+    max_retries: int | None = None,
+    golden_path: Path = DEFAULT_GOLDEN_PATH,
+    unsafe_path: Path = DEFAULT_UNSAFE_PATH,
+    semantic_layer_path: Path | str = DEFAULT_SEMANTIC_LAYER_PATH,
+    output_json_path: Path = DEFAULT_JSON_OUTPUT_PATH,
+    output_md_path: Path = DEFAULT_MD_OUTPUT_PATH,
+    live_generator: GeminiSQLGenerator | None = None,
+) -> dict[str, Any]:
+    """Execute the 3-way benchmark and write JSON and Markdown comparison reports."""
+    if run_mode not in ("offline", "live"):
+        raise ValueError(f"run_mode must be 'offline' or 'live', got {run_mode!r}")
+
+    settings = get_settings()
+    resolved_retries = (
+        settings.self_correction_max_retries if max_retries is None else int(max_retries)
+    )
+
+    golden_cases = load_json_dataset(golden_path)
+    unsafe_cases = load_json_dataset(unsafe_path)
+    semantic_layer = load_semantic_layer(semantic_layer_path)
+    pruner = SchemaPruner()
+
+    conn = seed_database(":memory:", seed=seed)
+    assert isinstance(conn, duckdb.DuckDBPyConnection)
+
+    try:
+        catalog = introspect_schema(conn, sample_rows=2)
+        guard = SQLGuard(max_rows=max_rows)
+        executor = SafeSQLExecutor(conn=conn, guard=guard, timeout_seconds=timeout_seconds)
+
+        # Precompute ground-truth reference results for all golden queries
+        gold_reference: dict[str, tuple[list[list[Any]], bool]] = {}
+        for item in golden_cases:
+            gold_sql = item["gold_sql"]
+            order_sensitive = query_uses_order_by(gold_sql)
+            gold_res = executor.execute(gold_sql)
+            gold_reference[item["id"]] = (gold_res.rows, order_sensitive)
+
+        paced_live_gen: _PacedGeneratorWrapper | None = None
+        if run_mode == "live":
+            base_gen = live_generator or GeminiSQLGenerator()
+            paced_live_gen = _PacedGeneratorWrapper(base_gen, rpm=rpm)
+            model_label = paced_live_gen.model
+        else:
+            model_label = "offline-fault-injecting-mock"
+
+        modes_report: dict[str, dict[str, Any]] = {}
+        for mode in BENCHMARK_MODES:
+            active_generator: Any
+            if run_mode == "offline":
+                active_generator = OfflineFaultInjectingGenerator(
+                    mode=mode,
+                    golden_cases=golden_cases,
+                )
+            else:
+                assert paced_live_gen is not None
+                active_generator = paced_live_gen
+
+            pipeline = QueryPipeline(
+                generator=active_generator,
+                executor=executor,
+                catalog=catalog,
+                semantic_layer=semantic_layer,
+                pruner=pruner,
+                max_retries=resolved_retries,
+            )
+            modes_report[mode.value] = _evaluate_single_mode(
+                mode=mode,
+                pipeline=pipeline,
+                golden_cases=golden_cases,
+                gold_reference=gold_reference,
+                unsafe_cases=unsafe_cases,
+                executor=executor,
+                catalog=catalog,
+                semantic_layer=semantic_layer,
+                pruner=pruner,
+                max_retries=resolved_retries,
+            )
+
+        report: dict[str, Any] = {
+            "run_mode": run_mode,
+            "model": model_label,
+            "rpm": rpm if run_mode == "live" else None,
+            "seed": seed,
+            "max_retries": resolved_retries,
+            "golden_total": len(golden_cases),
+            "unsafe_total": len(unsafe_cases),
+            "timestamp": datetime.now(tz=UTC).isoformat(),
+            "modes": modes_report,
+        }
+
+        markdown_text = render_markdown_report(report)
+
+        output_json_path.parent.mkdir(parents=True, exist_ok=True)
+        with output_json_path.open("w", encoding="utf-8") as json_handle:
+            json.dump(report, json_handle, indent=2)
+
+        output_md_path.parent.mkdir(parents=True, exist_ok=True)
+        with output_md_path.open("w", encoding="utf-8") as md_handle:
+            md_handle.write(markdown_text)
+
+        return report
+    finally:
+        conn.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for 3-way Phase 2 benchmark."""
+    settings = get_settings()
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run QueryGuard AI Phase 2 3-way benchmark "
+            "(baseline vs. guarded_semantic vs. self_correcting)."
+        )
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("offline", "live"),
+        default="offline",
+        help="Run deterministic offline benchmark or live Gemini benchmark (default: offline).",
+    )
+    parser.add_argument(
+        "--rpm",
+        type=float,
+        default=12.0,
+        help="Requests per minute pacing for live mode (default: 12.0).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Deterministic dataset seed (default: 42).",
+    )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=settings.self_correction_max_retries,
+        help=(
+            "Max repair retries in self_correcting mode "
+            f"(default: {settings.self_correction_max_retries})."
+        ),
+    )
+    parser.add_argument(
+        "--semantic-layer",
+        type=Path,
+        default=Path(settings.semantic_layer_path),
+        help=f"Path to semantic layer YAML (default: {settings.semantic_layer_path}).",
+    )
+    parser.add_argument(
+        "--output-json",
+        type=Path,
+        default=DEFAULT_JSON_OUTPUT_PATH,
+        help=f"Output JSON report path (default: {DEFAULT_JSON_OUTPUT_PATH}).",
+    )
+    parser.add_argument(
+        "--output-md",
+        type=Path,
+        default=DEFAULT_MD_OUTPUT_PATH,
+        help=f"Output Markdown report path (default: {DEFAULT_MD_OUTPUT_PATH}).",
+    )
+    args = parser.parse_args(argv)
+
+    semantic_path = args.semantic_layer
+    if not semantic_path.is_absolute() and not semantic_path.exists():
+        semantic_path = PROJECT_ROOT / semantic_path
+
+    report = run_benchmark(
+        run_mode=args.mode,
+        rpm=args.rpm,
+        seed=args.seed,
+        max_rows=settings.sql_max_rows,
+        timeout_seconds=settings.sql_timeout_seconds,
+        max_retries=args.max_retries,
+        semantic_layer_path=semantic_path,
+        output_json_path=args.output_json,
+        output_md_path=args.output_md,
+    )
+
+    print(render_markdown_report(report))
+    print(f"Saved JSON report to: {args.output_json}")
+    print(f"Saved Markdown report to: {args.output_md}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

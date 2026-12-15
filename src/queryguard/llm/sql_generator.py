@@ -26,6 +26,17 @@ SYSTEM_PROMPT: Final[str] = (
     "to the sample values shown."
 )
 
+REPAIR_SYSTEM_PROMPT: Final[str] = (
+    "You are an expert DuckDB analytics SQL debugger and repair assistant. "
+    "Given a database schema (plus business metric definitions and canonical joins), "
+    "a user question, a previous SQL query that failed, and the exact error message, "
+    "output ONLY a single corrected, valid, read-only DuckDB SQL query "
+    "(SELECT or WITH ... SELECT). "
+    "Do not include explanations, comments, or markdown code fences. "
+    "Fix the root cause indicated by the error while adhering strictly to read-only SQL "
+    "and using only tables, columns, and literal values present in the provided schema."
+)
+
 _FENCED_BLOCK_RE: Final[re.Pattern[str]] = re.compile(
     r"```(?:sql|duckdb)?\s*\n?(.*?)\n?\s*```",
     re.IGNORECASE | re.DOTALL,
@@ -91,6 +102,26 @@ def build_sql_prompt(question: str, schema_text: str) -> str:
     )
 
 
+def build_repair_prompt(
+    question: str,
+    schema_context: str,
+    failed_sql: str,
+    error_message: str,
+) -> str:
+    """Build a focused SQL repair prompt including schema context, failed SQL, and exact error."""
+    return (
+        "### DuckDB Schema & Business Context\n"
+        f"{schema_context}\n\n"
+        "### Question\n"
+        f"{question.strip()}\n\n"
+        "### Previous Failed SQL\n"
+        f"{failed_sql.strip()}\n\n"
+        "### Exact Error Message\n"
+        f"{error_message.strip()}\n\n"
+        "### Corrected Read-Only DuckDB SQL Query\n"
+    )
+
+
 class GeminiSQLGenerator:
     """Generates DuckDB SQL from natural language using Google Gemini."""
 
@@ -143,9 +174,41 @@ class GeminiSQLGenerator:
 
         schema_text = schema.to_prompt_text() if isinstance(schema, SchemaCatalog) else schema
         prompt = build_sql_prompt(question, schema_text)
+        return self._call_model(prompt=prompt, system_instruction=SYSTEM_PROMPT)
+
+    def repair_sql(
+        self,
+        question: str,
+        schema_context: SchemaCatalog | str,
+        failed_sql: str,
+        error_message: str,
+    ) -> str:
+        """Repair a failed SQL query using schema context and the exact execution/guard error."""
+        if not question or not question.strip():
+            raise ValueError("question must be a non-empty string")
+        if not failed_sql or not failed_sql.strip():
+            raise ValueError("failed_sql must be a non-empty string")
+        if not error_message or not error_message.strip():
+            raise ValueError("error_message must be a non-empty string")
+
+        context_text = (
+            schema_context.to_prompt_text()
+            if isinstance(schema_context, SchemaCatalog)
+            else schema_context
+        )
+        prompt = build_repair_prompt(
+            question=question,
+            schema_context=context_text,
+            failed_sql=failed_sql,
+            error_message=error_message,
+        )
+        return self._call_model(prompt=prompt, system_instruction=REPAIR_SYSTEM_PROMPT)
+
+    def _call_model(self, *, prompt: str, system_instruction: str) -> str:
+        """Call Gemini with exponential backoff on 429/503 and strip SQL markdown fences."""
         config = types.GenerateContentConfig(
             temperature=self.temperature,
-            system_instruction=SYSTEM_PROMPT,
+            system_instruction=system_instruction,
         )
 
         last_error: Exception | None = None

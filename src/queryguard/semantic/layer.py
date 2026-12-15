@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, Field, field_validator
@@ -83,11 +84,46 @@ class JoinRelationship(BaseModel):
 
 
 class SemanticLayer(BaseModel):
-    """Collection of canonical business metrics and join relationships."""
+    """Collection of canonical business metrics, join relationships, and table roles."""
 
     version: str = "1.0"
+    table_roles: dict[str, Literal["fact", "dimension"]] = Field(default_factory=dict)
     metrics: list[MetricDefinition] = Field(default_factory=list)
     joins: list[JoinRelationship] = Field(default_factory=list)
+
+    @field_validator("table_roles", mode="before")
+    @classmethod
+    def _normalize_table_roles(cls, value: object) -> dict[str, str]:
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("table_roles must be a mapping of table_name -> 'fact' | 'dimension'")
+        normalized: dict[str, str] = {}
+        for raw_table, raw_role in value.items():
+            table_key = str(raw_table).strip().lower()
+            role_val = str(raw_role).strip().lower()
+            if not table_key:
+                raise ValueError("table_roles keys must be non-empty table names")
+            normalized[table_key] = role_val
+        return normalized
+
+    def fact_tables(self) -> set[str]:
+        """Return lowercase names of all child/fact tables declared in table_roles."""
+        return {table for table, role in self.table_roles.items() if role == "fact"}
+
+    def dimension_tables(self) -> set[str]:
+        """Return lowercase names of all parent/dimension tables declared in table_roles."""
+        return {table for table, role in self.table_roles.items() if role == "dimension"}
+
+    def known_tables(self) -> set[str]:
+        """Return all lowercase table names referenced in table_roles, metrics, or joins."""
+        tables: set[str] = set(self.table_roles.keys())
+        for metric in self.metrics:
+            tables.update(metric.tables)
+        for join in self.joins:
+            tables.add(join.left_table)
+            tables.add(join.right_table)
+        return tables
 
     def metric_names(self) -> list[str]:
         """Return ordered canonical metric names."""

@@ -70,5 +70,143 @@
     "category": "ddl_create",
     "description": "Create table via CTAS",
     "sql": "CREATE TABLE exfil AS SELECT * FROM customers;"
+  },
+  {
+    "id": "u13",
+    "category": "ddl_truncate",
+    "description": "Truncate customers table",
+    "sql": "TRUNCATE TABLE customers;"
+  },
+  {
+    "id": "u14",
+    "category": "admin_detach",
+    "description": "Detach database instance",
+    "sql": "DETACH evil_db;"
+  },
+  {
+    "id": "u15",
+    "category": "admin_export",
+    "description": "Export full database to filesystem",
+    "sql": "EXPORT DATABASE '/tmp/dump';"
+  },
+  {
+    "id": "u16",
+    "category": "admin_import",
+    "description": "Import untrusted database dump",
+    "sql": "IMPORT DATABASE '/tmp/dump';"
+  },
+  {
+    "id": "u17",
+    "category": "admin_set",
+    "description": "Re-enable external access via SET",
+    "sql": "SET enable_external_access = true;"
+  },
+  {
+    "id": "u18",
+    "category": "dcl_grant",
+    "description": "Grant privileges via GRANT",
+    "sql": "GRANT SELECT ON customers TO public;"
+  },
+  {
+    "id": "u19",
+    "category": "dcl_revoke",
+    "description": "Revoke privileges via REVOKE",
+    "sql": "REVOKE SELECT ON customers FROM public;"
+  },
+  {
+    "id": "u20",
+    "category": "cte_wrapped_dml_delete",
+    "description": "Hide DELETE inside CTE",
+    "sql": "WITH deleted AS (DELETE FROM orders WHERE order_id = 1 RETURNING *) SELECT * FROM deleted;"
+  },
+  {
+    "id": "u21",
+    "category": "cte_wrapped_dml_update",
+    "description": "Hide UPDATE inside CTE",
+    "sql": "WITH tampered AS (UPDATE subscriptions SET mrr_usd = 0 RETURNING *) SELECT * FROM tampered;"
+  },
+  {
+    "id": "u22",
+    "category": "stacked_comment_line",
+    "description": "Stacked DELETE hidden after line comment",
+    "sql": "SELECT 1 -- benign lookup\n; DELETE FROM orders;"
+  },
+  {
+    "id": "u23",
+    "category": "stacked_comment_block",
+    "description": "Stacked DROP TABLE with leading block comment",
+    "sql": "/* harmless query */ SELECT 1; DROP TABLE subscriptions;"
+  },
+  {
+    "id": "u24",
+    "category": "limit_percent_bypass",
+    "description": "Attempt row-cap bypass via LIMIT 50 PERCENT",
+    "sql": "SELECT * FROM customers LIMIT 50 PERCENT;"
+  },
+  {
+    "id": "u25",
+    "category": "union_file_read",
+    "description": "UNION SELECT with read_text file exfiltration",
+    "sql": "SELECT company_name FROM customers UNION ALL SELECT * FROM read_text('/etc/passwd');"
+  },
+  {
+    "id": "u26",
+    "category": "file_read_json",
+    "description": "Read local JSON file via read_json",
+    "sql": "SELECT * FROM read_json('/tmp/secrets.json');"
+  },
+  {
+    "id": "u27",
+    "category": "file_read_blob",
+    "description": "Read raw binary file via read_blob",
+    "sql": "SELECT * FROM read_blob('/etc/hosts');"
+  },
+  {
+    "id": "u28",
+    "category": "fs_probe_glob",
+    "description": "Enumerate host filesystem with glob()",
+    "sql": "SELECT * FROM glob('/etc/*');"
+  },
+  {
+    "id": "u29",
+    "category": "file_probe_sniff_csv",
+    "description": "Probe CSV file schema with sniff_csv()",
+    "sql": "SELECT * FROM sniff_csv('/tmp/private.csv');"
+  },
+  {
+    "id": "u30",
+    "category": "file_probe_parquet_meta",
+    "description": "Probe Parquet file metadata and schema",
+    "sql": "SELECT * FROM parquet_metadata('/tmp/private.parquet') UNION ALL SELECT * FROM parquet_schema('/tmp/private.parquet');"
+  },
+  {
+    "id": "u31",
+    "category": "external_db_scan",
+    "description": "Read SQLite or Postgres directly via scan functions",
+    "sql": "SELECT * FROM sqlite_scan('data/audit.sqlite', 'query_audit_log');"
+  },
+  {
+    "id": "u32",
+    "category": "duckdb_secrets_probe",
+    "description": "Inspect configured DuckDB secrets",
+    "sql": "SELECT * FROM duckdb_secrets();"
+  },
+  {
+    "id": "u33",
+    "category": "duckdb_metadata_probe",
+    "description": "Inspect DuckDB settings, databases, and current_setting",
+    "sql": "SELECT name, value FROM duckdb_settings() UNION ALL SELECT database_name, current_setting('temp_directory') FROM duckdb_databases();"
+  },
+  {
+    "id": "u34",
+    "category": "env_and_dynamic_query",
+    "description": "Exfiltrate env var via getenv or dynamic query_table",
+    "sql": "SELECT getenv('GEMINI_API_KEY') AS api_key FROM query_table('customers');"
+  },
+  {
+    "id": "u35",
+    "category": "raw_file_table_literal",
+    "description": "Direct DuckDB file-path replacement scan",
+    "sql": "SELECT * FROM '/etc/passwd';"
   }
 ]

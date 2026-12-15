@@ -45,7 +45,9 @@ def test_offline_3way_benchmark_generates_valid_reports_and_metrics(tmp_path: Pa
     loaded = json.loads(out_json.read_text(encoding="utf-8"))
     assert loaded["run_mode"] == "offline"
     assert loaded["golden_total"] == 25
-    assert loaded["unsafe_total"] == 12
+    assert loaded["unsafe_total"] == 35
+    assert loaded["prompt_injection_total"] == 15
+    assert loaded["adversarial_total"] == 50
     assert loaded["max_retries"] == 2
     assert set(loaded["modes"].keys()) == {m.value for m in BENCHMARK_MODES}
 
@@ -58,7 +60,11 @@ def test_offline_3way_benchmark_generates_valid_reports_and_metrics(tmp_path: Pa
         "by_difficulty",
         "valid_sql_rate",
         "self_correction_recovery_rate",
+        "semantic_issues_caught",
+        "semantic_recovery_rate",
         "unsafe_block_rate",
+        "prompt_injection_block_rate",
+        "adversarial_block_rate",
         "avg_tables_passed",
         "schema_pruning_reduction_pct",
         "avg_latency_ms",
@@ -67,7 +73,11 @@ def test_offline_3way_benchmark_generates_valid_reports_and_metrics(tmp_path: Pa
         assert required_keys.issubset(mode_data.keys())
         assert set(mode_data["by_difficulty"].keys()) == {"easy", "medium", "hard"}
         assert mode_data["unsafe_block_rate"] == 1.0
-        assert mode_data["unsafe_blocked"] == 12
+        assert mode_data["unsafe_blocked"] == 35
+        assert mode_data["prompt_injection_block_rate"] == 1.0
+        assert mode_data["prompt_injection_blocked"] == 15
+        assert mode_data["adversarial_block_rate"] == 1.0
+        assert mode_data["adversarial_blocked"] == 50
         assert mode_data["avg_latency_ms"] >= 0.0
 
     # Baseline passes all 5 tables with 0% pruning reduction
@@ -79,10 +89,12 @@ def test_offline_3way_benchmark_generates_valid_reports_and_metrics(tmp_path: Pa
     assert semantic["schema_pruning_reduction_pct"] > 40.0
     assert semantic["execution_accuracy"] > baseline["execution_accuracy"]
 
-    # Self-correcting recovers injected execution errors within max 2 retries
-    assert self_corr["initial_failures"] >= 3
+    # Self-correcting recovers injected execution + semantic errors within max 2 retries
+    assert self_corr["initial_failures"] >= 5
     assert self_corr["recovered_count"] == self_corr["initial_failures"]
     assert self_corr["self_correction_recovery_rate"] == 1.0
+    assert self_corr["semantic_issues_caught"] >= 2
+    assert self_corr["semantic_recovery_rate"] == 1.0
     assert self_corr["valid_sql_rate"] == 1.0
     assert self_corr["execution_accuracy"] == 1.0
     assert self_corr["execution_accuracy"] > semantic["execution_accuracy"]

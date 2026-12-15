@@ -1,4 +1,11 @@
-version: "1.0"
+version: "2.0"
+
+table_roles:
+  customers: dimension
+  products: dimension
+  orders: fact
+  subscriptions: fact
+  support_tickets: fact
 
 metrics:
   - name: mrr
@@ -132,12 +139,11 @@ metrics:
 
   - name: avg_csat
     display_name: "Average CSAT Score"
-    description: "Average customer satisfaction (CSAT) score across support tickets with a recorded non-NULL CSAT score."
+    description: "Average customer satisfaction (CSAT) score across support tickets. SQL AVG(csat_score) ignores NULL values automatically; do NOT add a global WHERE csat_score IS NOT NULL filter when other columns such as resolution_hours or ticket counts are aggregated in the same query."
     sql_formula: "AVG(support_tickets.csat_score)"
     tables:
       - support_tickets
-    filters:
-      - "support_tickets.csat_score IS NOT NULL"
+    filters: []
     synonyms:
       - avg csat
       - average csat

@@ -1,6 +1,8 @@
-"""Append-only SQLite query audit logging."""
+"""Append-only, SHA-256 hash-chained SQLite query audit logging."""
 
 from queryguard.audit.audit_log import (
+    GENESIS_HASH,
+    AuditChainVerification,
     AuditEvent,
     AuditEventCreate,
     AuditStatus,
@@ -9,6 +11,8 @@ from queryguard.audit.audit_log import (
 )
 
 __all__ = [
+    "GENESIS_HASH",
+    "AuditChainVerification",
     "AuditEvent",
     "AuditEventCreate",
     "AuditStatus",

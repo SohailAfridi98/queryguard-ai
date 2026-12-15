@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from queryguard.audit.audit_log import AuditEventCreate, QueryAuditLog
+from queryguard.audit.audit_log import GENESIS_HASH, AuditEventCreate, QueryAuditLog
 
 
 def test_audit_log_records_filters_and_summarizes(tmp_path: Path) -> None:
@@ -90,6 +90,17 @@ def test_audit_log_records_filters_and_summarizes(tmp_path: Path) -> None:
     assert summary.success_rate_pct == pytest.approx(33.33, abs=0.01)
     assert summary.block_rate_pct == pytest.approx(33.33, abs=0.01)
     assert summary.avg_latency_ms == pytest.approx(10.0, abs=0.01)
+    assert summary.chain_valid is True
+
+    # SHA-256 chain linkage across persisted records
+    assert e1.prev_hash == GENESIS_HASH
+    assert len(e1.row_hash) == 64
+    assert e2.prev_hash == e1.row_hash
+    assert e3.prev_hash == e2.row_hash
+    chain_check = audit.verify_chain()
+    assert chain_check.valid is True
+    assert chain_check.checked_rows == 3
+    assert chain_check.broken_at_id is None
 
 
 def test_audit_log_append_only_triggers_block_raw_update_and_delete(tmp_path: Path) -> None:
@@ -126,6 +137,53 @@ def test_audit_log_append_only_triggers_block_raw_update_and_delete(tmp_path: Pa
     events = audit.list_events()
     assert len(events) == 1
     assert events[0].status == "success"
+    assert audit.verify_chain().valid is True
+
+
+def test_audit_log_hash_chain_detects_out_of_band_tampering(tmp_path: Path) -> None:
+    db_file = tmp_path / "tamper_audit.sqlite"
+    audit = QueryAuditLog(db_path=db_file)
+    e1 = audit.record(
+        AuditEventCreate(
+            mode="self_correcting",
+            question="Count customers",
+            final_sql="SELECT COUNT(*) FROM customers LIMIT 100",
+            status="success",
+            row_count=1,
+            total_latency_ms=4.0,
+        )
+    )
+    e2 = audit.record(
+        AuditEventCreate(
+            mode="self_correcting",
+            question="Drop table",
+            final_sql="DROP TABLE customers",
+            status="blocked",
+            guard_blocked=True,
+            total_latency_ms=2.0,
+        )
+    )
+    assert audit.verify_chain().valid is True
+    assert audit.get_summary().chain_valid is True
+
+    # Simulate a privileged attacker dropping triggers and modifying row 1 out of band
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.execute("DROP TRIGGER trg_query_audit_log_no_update")
+        conn.execute(
+            "UPDATE query_audit_log SET question = 'Tampered question' WHERE id = ?",
+            (e1.id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    verification = audit.verify_chain()
+    assert verification.valid is False
+    assert verification.broken_at_id == e1.id
+    assert verification.reason is not None
+    assert audit.get_summary().chain_valid is False
+    assert e2.prev_hash == e1.row_hash
 
 
 def test_audit_log_supports_in_memory_database() -> None:

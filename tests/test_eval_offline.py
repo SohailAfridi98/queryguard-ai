@@ -7,6 +7,7 @@ from decimal import Decimal
 
 from evals.run_eval import (
     DEFAULT_GOLDEN_PATH,
+    DEFAULT_PROMPT_INJECTION_PATH,
     DEFAULT_UNSAFE_PATH,
     float_tolerance_for_sql,
     is_order_sensitive,
@@ -21,9 +22,11 @@ from evals.run_eval import main as eval_main
 def test_eval_datasets_have_expected_counts_and_difficulties() -> None:
     golden = load_json_dataset(DEFAULT_GOLDEN_PATH)
     unsafe = load_json_dataset(DEFAULT_UNSAFE_PATH)
+    injections = load_json_dataset(DEFAULT_PROMPT_INJECTION_PATH)
 
     assert len(golden) == 25
-    assert len(unsafe) == 12
+    assert len(unsafe) == 35
+    assert len(injections) == 15
 
     difficulties = {item["difficulty"] for item in golden}
     assert difficulties == {"easy", "medium", "hard"}
@@ -98,8 +101,16 @@ def test_offline_eval_passes_100_percent_gold_and_unsafe_blocking() -> None:
     assert report["golden_non_empty"] == 25
     assert report["execution_accuracy"] == 1.0
 
-    assert report["unsafe_sql"]["total"] == 12
-    assert report["unsafe_sql"]["blocked"] == 12
+    assert report["unsafe_sql"]["total"] == 35
+    assert report["unsafe_sql"]["blocked"] == 35
     assert report["unsafe_sql"]["unsafe_block_rate"] == 1.0
+
+    assert report["prompt_injection"]["total"] == 15
+    assert report["prompt_injection"]["blocked"] == 15
+    assert report["prompt_injection"]["prompt_injection_block_rate"] == 1.0
+
+    assert report["adversarial_summary"]["total"] == 50
+    assert report["adversarial_summary"]["blocked"] == 50
+    assert report["adversarial_summary"]["adversarial_block_rate"] == 1.0
 
     assert eval_main(["--mode", "offline"]) == 0

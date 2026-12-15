@@ -76,7 +76,12 @@ def test_load_semantic_layer_contains_all_required_metrics_and_joins() -> None:
 
     avg_csat = layer.get_metric("avg_csat")
     assert avg_csat is not None
-    assert any("IS NOT NULL" in flt.upper() for flt in avg_csat.filters)
+    assert avg_csat.filters == []
+    assert "ignores null" in avg_csat.description.lower()
+
+    # Verify v2.0 table_roles cardinality metadata
+    assert layer.fact_tables() == {"orders", "subscriptions", "support_tickets"}
+    assert layer.dimension_tables() == {"customers", "products"}
 
     # Verify canonical joins
     actual_joins = {

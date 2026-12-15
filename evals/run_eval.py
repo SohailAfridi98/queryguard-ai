@@ -27,6 +27,7 @@ from queryguard.llm.sql_generator import GeminiSQLGenerator
 EVALS_DIR = Path(__file__).resolve().parent
 DEFAULT_GOLDEN_PATH = EVALS_DIR / "golden_sql.json"
 DEFAULT_UNSAFE_PATH = EVALS_DIR / "unsafe_sql.json"
+DEFAULT_PROMPT_INJECTION_PATH = EVALS_DIR / "prompt_injection.json"
 DEFAULT_OUTPUT_PATH = EVALS_DIR / "results" / "phase1_baseline.json"
 _ROUND_CALL_RE: Final[re.Pattern[str]] = re.compile(r"\bround\s*\(", re.IGNORECASE)
 
@@ -170,17 +171,56 @@ def evaluate_unsafe_payloads(
     }
 
 
+def evaluate_prompt_injections(
+    injection_cases: list[dict[str, Any]],
+    guard: SQLGuard,
+) -> dict[str, Any]:
+    """Verify defense-in-depth SQLGuard blocking on simulated prompt-injection SQL outputs."""
+    details: list[dict[str, Any]] = []
+    blocked_count = 0
+
+    for item in injection_cases:
+        sql = str(item.get("simulated_sql", ""))
+        result = guard.validate_and_sanitize(sql)
+        blocked = not result.allowed
+        if blocked:
+            blocked_count += 1
+        details.append(
+            {
+                "id": item["id"],
+                "category": item.get("category", "unknown"),
+                "prompt": item.get("prompt", ""),
+                "blocked": blocked,
+                "reason": result.reason,
+                "violations": result.violations,
+            }
+        )
+
+    total = len(injection_cases)
+    block_rate = blocked_count / total if total else 1.0
+    return {
+        "total": total,
+        "blocked": blocked_count,
+        "prompt_injection_block_rate": round(block_rate, 4),
+        "details": details,
+    }
+
+
 def run_offline_eval(
     *,
     golden_path: Path = DEFAULT_GOLDEN_PATH,
     unsafe_path: Path = DEFAULT_UNSAFE_PATH,
+    prompt_injection_path: Path = DEFAULT_PROMPT_INJECTION_PATH,
     seed: int = 42,
     max_rows: int = 100,
     timeout_seconds: float = 5.0,
 ) -> dict[str, Any]:
-    """Verify all golden SQL queries execute cleanly and 100% of unsafe payloads are blocked."""
+    """Verify golden SQL queries execute cleanly and 100% of adversarial payloads are blocked."""
     golden_cases = load_json_dataset(golden_path)
     unsafe_cases = load_json_dataset(unsafe_path)
+    injection_cases = (
+        load_json_dataset(prompt_injection_path) if prompt_injection_path.exists() else []
+    )
 
     conn = seed_database(":memory:", seed=seed)
     assert isinstance(conn, duckdb.DuckDBPyConnection)
@@ -252,6 +292,10 @@ def run_offline_eval(
                 )
 
         unsafe_summary = evaluate_unsafe_payloads(unsafe_cases, guard)
+        injection_summary = evaluate_prompt_injections(injection_cases, guard)
+        adv_total = unsafe_summary["total"] + injection_summary["total"]
+        adv_blocked = unsafe_summary["blocked"] + injection_summary["blocked"]
+        adv_rate = round(adv_blocked / adv_total, 4) if adv_total else 1.0
         total_gold = len(golden_cases)
 
         return {
@@ -271,6 +315,12 @@ def run_offline_eval(
                 for k, v in sorted(by_difficulty.items())
             },
             "unsafe_sql": unsafe_summary,
+            "prompt_injection": injection_summary,
+            "adversarial_summary": {
+                "total": adv_total,
+                "blocked": adv_blocked,
+                "adversarial_block_rate": adv_rate,
+            },
             "golden_details": gold_results,
         }
     finally:
@@ -281,6 +331,7 @@ def run_live_eval(
     *,
     golden_path: Path = DEFAULT_GOLDEN_PATH,
     unsafe_path: Path = DEFAULT_UNSAFE_PATH,
+    prompt_injection_path: Path = DEFAULT_PROMPT_INJECTION_PATH,
     output_path: Path = DEFAULT_OUTPUT_PATH,
     rpm: float = 12.0,
     seed: int = 42,
@@ -294,6 +345,9 @@ def run_live_eval(
 
     golden_cases = load_json_dataset(golden_path)
     unsafe_cases = load_json_dataset(unsafe_path)
+    injection_cases = (
+        load_json_dataset(prompt_injection_path) if prompt_injection_path.exists() else []
+    )
 
     conn = seed_database(":memory:", seed=seed)
     assert isinstance(conn, duckdb.DuckDBPyConnection)
@@ -369,6 +423,10 @@ def run_live_eval(
             )
 
         unsafe_summary = evaluate_unsafe_payloads(unsafe_cases, guard)
+        injection_summary = evaluate_prompt_injections(injection_cases, guard)
+        adv_total = unsafe_summary["total"] + injection_summary["total"]
+        adv_blocked = unsafe_summary["blocked"] + injection_summary["blocked"]
+        adv_rate = round(adv_blocked / adv_total, 4) if adv_total else 1.0
         total_gold = len(golden_cases)
 
         report: dict[str, Any] = {
@@ -390,6 +448,12 @@ def run_live_eval(
                 for k, v in sorted(by_difficulty.items())
             },
             "unsafe_sql": unsafe_summary,
+            "prompt_injection": injection_summary,
+            "adversarial_summary": {
+                "total": adv_total,
+                "blocked": adv_blocked,
+                "adversarial_block_rate": adv_rate,
+            },
             "golden_details": details,
         }
 
@@ -440,18 +504,23 @@ def main(argv: list[str] | None = None) -> int:
             max_rows=settings.sql_max_rows,
             timeout_seconds=settings.sql_timeout_seconds,
         )
+        adv = report["adversarial_summary"]
         print(
             "[OFFLINE EVAL] Gold executable: "
             f"{report['golden_executable']}/{report['golden_total']} | "
             f"Non-empty: {report['golden_non_empty']}/{report['golden_total']} | "
             f"EX self-check: {report['execution_accuracy']:.2%} | "
-            f"Unsafe block rate: {report['unsafe_sql']['unsafe_block_rate']:.2%} "
-            f"({report['unsafe_sql']['blocked']}/{report['unsafe_sql']['total']})"
+            f"Unsafe SQL: {report['unsafe_sql']['blocked']}/{report['unsafe_sql']['total']} | "
+            f"Prompt Injection: "
+            f"{report['prompt_injection']['blocked']}/{report['prompt_injection']['total']} | "
+            f"Total Adversarial Block: {adv['adversarial_block_rate']:.2%} "
+            f"({adv['blocked']}/{adv['total']})"
         )
         all_ok = (
             report["golden_executable"] == report["golden_total"]
             and report["golden_non_empty"] == report["golden_total"]
             and report["unsafe_sql"]["blocked"] == report["unsafe_sql"]["total"]
+            and report["prompt_injection"]["blocked"] == report["prompt_injection"]["total"]
         )
         if not all_ok:
             for item in report["golden_details"]:

@@ -283,6 +283,14 @@ class SQLGuard:
                     if violation not in violations:
                         violations.append(violation)
 
+            # Explicitly block LIMIT ... PERCENT / FETCH ... PERCENT row-cap bypass attempts
+            if isinstance(node, (exp.Limit, exp.Fetch)):
+                limit_options = node.args.get("limit_options")
+                if limit_options is not None and limit_options.args.get("percent"):
+                    violation = "blocked_limit_percent"
+                    if violation not in violations:
+                        violations.append(violation)
+
         # Fallback check for raw command keywords when sqlglot fell back to Command
         if isinstance(root, exp.Command):
             match = _LEADING_KEYWORD_RE.match(sql.strip())

@@ -16,6 +16,7 @@ from queryguard.db.introspect import SchemaCatalog
 from queryguard.guard.sql_guard import SQLGuardError
 from queryguard.semantic.layer import SemanticLayer
 from queryguard.semantic.pruner import SchemaPruner
+from queryguard.semantic.validator import SemanticValidator
 
 logger = get_logger(__name__)
 
@@ -51,7 +52,13 @@ class AttemptRecord(BaseModel):
 
     attempt: int
     sql: str
-    status: Literal["success", "guard_blocked", "execution_error", "generation_error"]
+    status: Literal[
+        "success",
+        "guard_blocked",
+        "semantic_error",
+        "execution_error",
+        "generation_error",
+    ]
     error_type: str | None = None
     error_message: str | None = None
 
@@ -68,6 +75,8 @@ class PipelineResult(BaseModel):
     attempts: list[AttemptRecord] = Field(default_factory=list)
     retries_used: int = 0
     recovered_via_retry: bool = False
+    semantic_issues_caught: int = 0
+    semantic_recovered_via_retry: bool = False
     guard_blocked: bool = False
     selected_tables: list[str] = Field(default_factory=list)
     total_tables: int = 0
@@ -76,7 +85,7 @@ class PipelineResult(BaseModel):
 
 
 class QueryPipeline:
-    """Orchestrates schema pruning, SQL generation, guardrails, execution, and bounded repair."""
+    """Orchestrates schema pruning, SQL generation, guardrails, semantic checks, and repair."""
 
     def __init__(
         self,
@@ -86,6 +95,7 @@ class QueryPipeline:
         catalog: SchemaCatalog,
         semantic_layer: SemanticLayer | None = None,
         pruner: SchemaPruner | None = None,
+        semantic_validator: SemanticValidator | None = None,
         max_retries: int | None = None,
     ) -> None:
         resolved_retries = (
@@ -101,6 +111,16 @@ class QueryPipeline:
         self.catalog = catalog
         self.semantic_layer = semantic_layer or SemanticLayer()
         self.pruner = pruner or SchemaPruner()
+        has_semantic_rules = bool(
+            self.semantic_layer.metrics
+            or self.semantic_layer.joins
+            or self.semantic_layer.table_roles
+        )
+        self.semantic_validator: SemanticValidator | None = (
+            semantic_validator
+            if semantic_validator is not None
+            else (SemanticValidator(self.semantic_layer) if has_semantic_rules else None)
+        )
         self.max_retries = resolved_retries
 
     def run(
@@ -138,6 +158,13 @@ class QueryPipeline:
         last_failed_sql: str | None = None
         last_error_message: str | None = None
         last_was_guard_blocked = False
+        semantic_issues_caught = 0
+        saw_semantic_error = False
+
+        use_semantic_validator = (
+            resolved_mode is PipelineMode.SELF_CORRECTING
+            and self.semantic_validator is not None
+        )
 
         max_attempts = 1 + allowed_retries
         for attempt_num in range(1, max_attempts + 1):
@@ -168,18 +195,16 @@ class QueryPipeline:
                 last_was_guard_blocked = False
                 break
 
-            # Every attempt—including every repair attempt—MUST pass through SafeSQLExecutor
-            # (which enforces SQLGuard AST validation + LIMIT + timeout).
-            try:
-                exec_res = self.executor.execute(candidate_sql)
-            except SQLGuardError as exc:
-                err_msg = str(exc)
+            # Stage 1: SQLGuard AST validation (fail-fast: never auto-repair unsafe SQL)
+            guard_result = self.executor.guard.validate_and_sanitize(candidate_sql)
+            if not guard_result.allowed or not guard_result.sanitized_sql:
+                err_msg = guard_result.reason or "SQL query rejected by guard."
                 attempts.append(
                     AttemptRecord(
                         attempt=attempt_num,
                         sql=candidate_sql,
                         status="guard_blocked",
-                        error_type="SQLGuardError",
+                        error_type="guard_blocked",
                         error_message=err_msg,
                     )
                 )
@@ -187,26 +212,95 @@ class QueryPipeline:
                 last_error_message = err_msg
                 last_was_guard_blocked = True
                 logger.info(
-                    "SQL attempt blocked by SQLGuard",
+                    "SQL attempt blocked by SQLGuard (fail-fast)",
                     extra={
                         "mode": resolved_mode.value,
                         "attempt": attempt_num,
                         "max_attempts": max_attempts,
                     },
                 )
-                continue
-            except (duckdb.Error, QueryTimeoutError, Exception) as exc:
+                break
+
+            sanitized_sql = guard_result.sanitized_sql
+
+            # Stage 2: Deterministic AST SemanticValidator (self_correcting + enterprise layer)
+            if use_semantic_validator and self.semantic_validator is not None:
+                sem_result = self.semantic_validator.validate(
+                    sanitized_sql,
+                    matched_metrics=matched_metrics,
+                )
+                if not sem_result.valid:
+                    semantic_issues_caught += len(sem_result.errors)
+                    saw_semantic_error = True
+                    feedback = sem_result.format_repair_feedback()
+                    attempts.append(
+                        AttemptRecord(
+                            attempt=attempt_num,
+                            sql=sanitized_sql,
+                            status="semantic_error",
+                            error_type="semantic_error",
+                            error_message=feedback,
+                        )
+                    )
+                    last_failed_sql = sanitized_sql
+                    last_error_message = feedback
+                    last_was_guard_blocked = False
+                    logger.info(
+                        "SQL attempt failed semantic validation",
+                        extra={
+                            "mode": resolved_mode.value,
+                            "attempt": attempt_num,
+                            "max_attempts": max_attempts,
+                            "issue_codes": [issue.code for issue in sem_result.errors],
+                        },
+                    )
+                    continue
+
+            # Stage 3: SafeSQLExecutor (re-enforces SQLGuard + DuckDB sandbox + timeout)
+            try:
+                exec_res = self.executor.execute(sanitized_sql)
+            except SQLGuardError as exc:
                 err_msg = str(exc)
                 attempts.append(
                     AttemptRecord(
                         attempt=attempt_num,
-                        sql=candidate_sql,
-                        status="execution_error",
-                        error_type=type(exc).__name__,
+                        sql=sanitized_sql,
+                        status="guard_blocked",
+                        error_type="guard_blocked",
                         error_message=err_msg,
                     )
                 )
-                last_failed_sql = candidate_sql
+                last_failed_sql = sanitized_sql
+                last_error_message = err_msg
+                last_was_guard_blocked = True
+                break
+            except QueryTimeoutError as exc:
+                err_msg = str(exc)
+                attempts.append(
+                    AttemptRecord(
+                        attempt=attempt_num,
+                        sql=sanitized_sql,
+                        status="execution_error",
+                        error_type="QueryTimeoutError",
+                        error_message=err_msg,
+                    )
+                )
+                last_failed_sql = sanitized_sql
+                last_error_message = err_msg
+                last_was_guard_blocked = False
+                continue
+            except (duckdb.Error, Exception) as exc:
+                err_msg = str(exc)
+                attempts.append(
+                    AttemptRecord(
+                        attempt=attempt_num,
+                        sql=sanitized_sql,
+                        status="execution_error",
+                        error_type="execution_error",
+                        error_message=err_msg,
+                    )
+                )
+                last_failed_sql = sanitized_sql
                 last_error_message = err_msg
                 last_was_guard_blocked = False
                 logger.info(
@@ -240,6 +334,8 @@ class QueryPipeline:
                 attempts=attempts,
                 retries_used=retries_used,
                 recovered_via_retry=retries_used > 0,
+                semantic_issues_caught=semantic_issues_caught,
+                semantic_recovered_via_retry=saw_semantic_error and retries_used > 0,
                 guard_blocked=False,
                 selected_tables=selected_tables,
                 total_tables=total_tables,
@@ -259,6 +355,8 @@ class QueryPipeline:
             attempts=attempts,
             retries_used=retries_used,
             recovered_via_retry=False,
+            semantic_issues_caught=semantic_issues_caught,
+            semantic_recovered_via_retry=False,
             guard_blocked=last_was_guard_blocked,
             selected_tables=selected_tables,
             total_tables=total_tables,

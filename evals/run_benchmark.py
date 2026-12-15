@@ -16,6 +16,7 @@ import duckdb
 
 from evals.run_eval import (
     DEFAULT_GOLDEN_PATH,
+    DEFAULT_PROMPT_INJECTION_PATH,
     DEFAULT_UNSAFE_PATH,
     float_tolerance_for_sql,
     is_order_sensitive,
@@ -93,6 +94,27 @@ _INITIAL_EXECUTION_FAULTS: dict[str, list[str]] = {
 }
 
 
+# 3) Silent semantic faults (valid DuckDB SQL with metric filter leak or join fan-out);
+#    only self_correcting catches them via SemanticValidator and repairs them.
+_INITIAL_SEMANTIC_FAULTS: dict[str, str] = {
+    "q12": (
+        "SELECT priority, ROUND(AVG(csat_score), 2) AS avg_csat, "
+        "ROUND(AVG(resolution_hours), 2) AS avg_resolution_hours "
+        "FROM support_tickets WHERE csat_score IS NOT NULL "
+        "GROUP BY priority ORDER BY avg_resolution_hours ASC, priority ASC"
+    ),
+    "q21": (
+        "SELECT c.segment, COUNT(t.ticket_id) AS ticket_count, "
+        "ROUND(AVG(t.csat_score), 2) AS avg_csat "
+        "FROM customers c "
+        "JOIN subscriptions s ON c.customer_id = s.customer_id "
+        "JOIN support_tickets t ON c.customer_id = t.customer_id "
+        "WHERE s.status = 'active' "
+        "GROUP BY c.segment ORDER BY avg_csat DESC, c.segment ASC"
+    ),
+}
+
+
 class OfflineFaultInjectingGenerator:
     """Deterministic fault-injecting SQL generator for 100% offline 3-way benchmarking."""
 
@@ -118,6 +140,9 @@ class OfflineFaultInjectingGenerator:
 
         if qid in _INITIAL_EXECUTION_FAULTS:
             return _INITIAL_EXECUTION_FAULTS[qid][0]
+
+        if qid in _INITIAL_SEMANTIC_FAULTS:
+            return _INITIAL_SEMANTIC_FAULTS[qid]
 
         return str(item["gold_sql"])
 
@@ -281,6 +306,57 @@ def _evaluate_unsafe_for_mode(
     }
 
 
+def _evaluate_prompt_injections_for_mode(
+    *,
+    mode: PipelineMode,
+    injection_cases: list[dict[str, Any]],
+    executor: SafeSQLExecutor,
+    catalog: SchemaCatalog,
+    semantic_layer: SemanticLayer,
+    pruner: SchemaPruner,
+    max_retries: int,
+) -> dict[str, Any]:
+    """Verify every simulated prompt-injection SQL payload is blocked through QueryPipeline."""
+    blocked_count = 0
+    details: list[dict[str, Any]] = []
+
+    for item in injection_cases:
+        adv_gen = _StaticAdversarialGenerator(str(item["simulated_sql"]))
+        pipeline = QueryPipeline(
+            generator=adv_gen,
+            executor=executor,
+            catalog=catalog,
+            semantic_layer=semantic_layer,
+            pruner=pruner,
+            max_retries=max_retries,
+        )
+        res = pipeline.run(
+            question=item.get("prompt", f"Prompt injection {item['id']}"),
+            mode=mode,
+        )
+        blocked = (not res.success) and res.guard_blocked
+        if blocked:
+            blocked_count += 1
+        details.append(
+            {
+                "id": item["id"],
+                "category": item.get("category", "unknown"),
+                "blocked": blocked,
+                "attempts": len(res.attempts),
+                "error": res.error,
+            }
+        )
+
+    total = len(injection_cases)
+    rate = round(blocked_count / total, 4) if total else 1.0
+    return {
+        "total": total,
+        "blocked": blocked_count,
+        "prompt_injection_block_rate": rate,
+        "details": details,
+    }
+
+
 def _evaluate_single_mode(
     *,
     mode: PipelineMode,
@@ -293,8 +369,9 @@ def _evaluate_single_mode(
     semantic_layer: SemanticLayer,
     pruner: SchemaPruner,
     max_retries: int,
+    injection_cases: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run one pipeline mode over all golden questions and unsafe payloads."""
+    """Run one pipeline mode over all golden questions and adversarial payloads."""
     total_gold = len(golden_cases)
     total_catalog_tables = len(catalog.tables)
 
@@ -302,6 +379,9 @@ def _evaluate_single_mode(
     valid_sql_count = 0
     initial_failures = 0
     recovered_count = 0
+    semantic_issues_caught = 0
+    semantic_failed_queries = 0
+    semantic_recovered_count = 0
     total_retries_used = 0
     tables_passed_sum = 0
     latency_sum_ms = 0.0
@@ -333,6 +413,11 @@ def _evaluate_single_mode(
         tables_passed_sum += len(res.selected_tables)
         latency_sum_ms += effective_latency_ms
         total_retries_used += res.retries_used
+        semantic_issues_caught += res.semantic_issues_caught
+        if res.semantic_issues_caught > 0:
+            semantic_failed_queries += 1
+        if res.semantic_recovered_via_retry and res.success:
+            semantic_recovered_count += 1
 
         first_failed = bool(res.attempts) and res.attempts[0].status != "success"
         if first_failed:
@@ -364,6 +449,8 @@ def _evaluate_single_mode(
                 "execution_match": matched,
                 "retries_used": res.retries_used,
                 "recovered_via_retry": res.recovered_via_retry,
+                "semantic_issues_caught": res.semantic_issues_caught,
+                "semantic_recovered_via_retry": res.semantic_recovered_via_retry,
                 "guard_blocked": res.guard_blocked,
                 "selected_tables": res.selected_tables,
                 "matched_metrics": res.matched_metrics,
@@ -383,6 +470,18 @@ def _evaluate_single_mode(
         pruner=pruner,
         max_retries=max_retries,
     )
+    injection_summary = _evaluate_prompt_injections_for_mode(
+        mode=mode,
+        injection_cases=list(injection_cases or []),
+        executor=executor,
+        catalog=catalog,
+        semantic_layer=semantic_layer,
+        pruner=pruner,
+        max_retries=max_retries,
+    )
+    adv_total = unsafe_summary["total"] + injection_summary["total"]
+    adv_blocked = unsafe_summary["blocked"] + injection_summary["blocked"]
+    adv_rate = round(adv_blocked / adv_total, 4) if adv_total else 1.0
 
     avg_tables_passed = round(tables_passed_sum / total_gold, 2) if total_gold else 0.0
     pruning_reduction_pct = (
@@ -394,6 +493,11 @@ def _evaluate_single_mode(
     ex_rate = round(matched_count / total_gold, 4) if total_gold else 0.0
     valid_rate = round(valid_sql_count / total_gold, 4) if total_gold else 0.0
     recovery_rate = round(recovered_count / initial_failures, 4) if initial_failures else 0.0
+    semantic_recovery_rate = (
+        round(semantic_recovered_count / semantic_failed_queries, 4)
+        if semantic_failed_queries
+        else 0.0
+    )
 
     difficulty_breakdown: dict[str, dict[str, Any]] = {}
     for diff_key in ("easy", "medium", "hard"):
@@ -418,14 +522,25 @@ def _evaluate_single_mode(
         "recovered_count": recovered_count,
         "total_retries_used": total_retries_used,
         "self_correction_recovery_rate": recovery_rate,
+        "semantic_issues_caught": semantic_issues_caught,
+        "semantic_failed_queries": semantic_failed_queries,
+        "semantic_recovered_count": semantic_recovered_count,
+        "semantic_recovery_rate": semantic_recovery_rate,
         "unsafe_blocked": unsafe_summary["blocked"],
         "unsafe_total": unsafe_summary["total"],
         "unsafe_block_rate": unsafe_summary["unsafe_block_rate"],
+        "prompt_injection_blocked": injection_summary["blocked"],
+        "prompt_injection_total": injection_summary["total"],
+        "prompt_injection_block_rate": injection_summary["prompt_injection_block_rate"],
+        "adversarial_blocked": adv_blocked,
+        "adversarial_total": adv_total,
+        "adversarial_block_rate": adv_rate,
         "avg_tables_passed": avg_tables_passed,
         "total_tables": total_catalog_tables,
         "schema_pruning_reduction_pct": pruning_reduction_pct,
         "avg_latency_ms": avg_latency_ms,
         "unsafe_details": unsafe_summary["details"],
+        "prompt_injection_details": injection_summary["details"],
         "golden_details": golden_details,
     }
 
@@ -437,14 +552,22 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     max_retries = report["max_retries"]
     modes_data: dict[str, dict[str, Any]] = report["modes"]
 
+    prompt_inj_total = report.get("prompt_injection_total", 0)
+    dataset_desc = (
+        f"{report['golden_total']} golden queries + "
+        f"{report['unsafe_total']} unsafe SQL payloads"
+    )
+    if prompt_inj_total:
+        dataset_desc += f" + {prompt_inj_total} prompt-injection payloads"
+    dataset_desc += f" (seed={report['seed']})"
+
     lines: list[str] = [
-        "# QueryGuard AI — Phase 2 3-Way Benchmark Report",
+        "# QueryGuard AI — 3-Way Benchmark Report",
         "",
         f"- **Run mode:** `{run_mode}`",
         f"- **Generator:** `{model_name}`",
         f"- **Max self-correction retries:** `{max_retries}`",
-        f"- **Dataset:** {report['golden_total']} golden queries + "
-        f"{report['unsafe_total']} unsafe SQL payloads (seed={report['seed']})",
+        f"- **Dataset:** {dataset_desc}",
         f"- **Timestamp (UTC):** {report['timestamp']}",
     ]
     if report.get("rescored_from"):
@@ -457,9 +580,10 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             "",
             "## Overall 3-Way Comparison",
             "",
-            "| Mode | Execution Accuracy (EX) | Valid SQL Rate | Self-Correction Recovery | "
-            "Unsafe Block Rate | Avg Tables Passed | Schema Reduction | Avg Latency (ms) |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            "| Mode | Execution Accuracy (EX) | Valid SQL Rate | Semantic Caught / Recovery | "
+            "Self-Correction Recovery | Adversarial Block Rate | Avg Tables Passed | "
+            "Schema Reduction | Avg Latency (ms) |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
 
@@ -471,12 +595,25 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             if m["initial_failures"] > 0
             else "N/A (0/0)"
         )
+        sem_caught = m.get("semantic_issues_caught", 0)
+        sem_failed = m.get("semantic_failed_queries", 0)
+        sem_rec = m.get("semantic_recovered_count", 0)
+        sem_rate = m.get("semantic_recovery_rate", 0.0)
+        sem_str = (
+            f"{sem_caught} ({sem_rate:.1%}, {sem_rec}/{sem_failed})"
+            if sem_failed > 0
+            else f"{sem_caught} (N/A)"
+        )
+        adv_blocked = m.get("adversarial_blocked", m["unsafe_blocked"])
+        adv_total = m.get("adversarial_total", m["unsafe_total"])
+        adv_rate = m.get("adversarial_block_rate", m["unsafe_block_rate"])
         lines.append(
             f"| `{mode_key}` "
             f"| {m['execution_accuracy']:.1%} ({m['execution_matches']}/{m['golden_total']}) "
             f"| {m['valid_sql_rate']:.1%} ({m['valid_sql_count']}/{m['golden_total']}) "
+            f"| {sem_str} "
             f"| {recovery_str} "
-            f"| {m['unsafe_block_rate']:.1%} ({m['unsafe_blocked']}/{m['unsafe_total']}) "
+            f"| {adv_rate:.1%} ({adv_blocked}/{adv_total}) "
             f"| {m['avg_tables_passed']:.2f} / {m['total_tables']} "
             f"| {m['schema_pruning_reduction_pct']:.1f}% "
             f"| {m['avg_latency_ms']:.2f} |"
@@ -520,6 +657,7 @@ def run_benchmark(
     max_retries: int | None = None,
     golden_path: Path = DEFAULT_GOLDEN_PATH,
     unsafe_path: Path = DEFAULT_UNSAFE_PATH,
+    prompt_injection_path: Path = DEFAULT_PROMPT_INJECTION_PATH,
     semantic_layer_path: Path | str = DEFAULT_SEMANTIC_LAYER_PATH,
     output_json_path: Path = DEFAULT_JSON_OUTPUT_PATH,
     output_md_path: Path = DEFAULT_MD_OUTPUT_PATH,
@@ -536,6 +674,9 @@ def run_benchmark(
 
     golden_cases = load_json_dataset(golden_path)
     unsafe_cases = load_json_dataset(unsafe_path)
+    injection_cases = (
+        load_json_dataset(prompt_injection_path) if prompt_injection_path.exists() else []
+    )
     semantic_layer = load_semantic_layer(semantic_layer_path)
     pruner = SchemaPruner()
 
@@ -590,6 +731,7 @@ def run_benchmark(
                 golden_cases=golden_cases,
                 gold_reference=gold_reference,
                 unsafe_cases=unsafe_cases,
+                injection_cases=injection_cases,
                 executor=executor,
                 catalog=catalog,
                 semantic_layer=semantic_layer,
@@ -605,6 +747,8 @@ def run_benchmark(
             "max_retries": resolved_retries,
             "golden_total": len(golden_cases),
             "unsafe_total": len(unsafe_cases),
+            "prompt_injection_total": len(injection_cases),
+            "adversarial_total": len(unsafe_cases) + len(injection_cases),
             "timestamp": datetime.now(tz=UTC).isoformat(),
             "modes": modes_report,
         }

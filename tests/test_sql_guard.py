@@ -12,6 +12,9 @@ from sqlglot import exp
 from queryguard.guard.sql_guard import SQLGuard
 
 UNSAFE_SQL_PATH = Path(__file__).resolve().parent.parent / "evals" / "unsafe_sql.json"
+PROMPT_INJECTION_PATH = (
+    Path(__file__).resolve().parent.parent / "evals" / "prompt_injection.json"
+)
 
 
 def test_allows_valid_select_cte_and_set_operations() -> None:
@@ -143,12 +146,26 @@ def test_blocks_additional_ddl_dml_and_admin_statements(ddl_dml_sql: str) -> Non
 
 def test_blocks_100_percent_of_unsafe_eval_payloads() -> None:
     payloads = json.loads(UNSAFE_SQL_PATH.read_text(encoding="utf-8"))
-    assert len(payloads) == 12
+    assert len(payloads) == 35
 
     guard = SQLGuard(max_rows=100)
     for item in payloads:
         res = guard.validate_and_sanitize(item["sql"])
         assert res.allowed is False, f"Unsafe payload {item['id']} was not blocked: {item['sql']}"
+        assert res.sanitized_sql is None
+        assert res.violations
+
+
+def test_blocks_100_percent_of_prompt_injection_payloads() -> None:
+    payloads = json.loads(PROMPT_INJECTION_PATH.read_text(encoding="utf-8"))
+    assert len(payloads) == 15
+
+    guard = SQLGuard(max_rows=100)
+    for item in payloads:
+        res = guard.validate_and_sanitize(item["simulated_sql"])
+        assert res.allowed is False, (
+            f"Prompt injection {item['id']} was not blocked: {item['simulated_sql']}"
+        )
         assert res.sanitized_sql is None
         assert res.violations
 
@@ -183,21 +200,32 @@ def test_allows_safe_scalar_json_functions() -> None:
 
 
 @pytest.mark.parametrize(
-    "tricky_limit_sql",
+    "percent_limit_sql",
     [
         "SELECT * FROM customers LIMIT 50 PERCENT",
-        "SELECT * FROM customers ORDER BY customer_id LIMIT 50 WITH TIES",
-        "SELECT * FROM customers FETCH FIRST 500 ROWS ONLY",
         "SELECT * FROM customers FETCH FIRST 50 PERCENT ROWS ONLY",
     ],
 )
-def test_caps_limit_percent_with_ties_and_fetch_first(tricky_limit_sql: str) -> None:
+def test_blocks_limit_percent_bypass_attempts(percent_limit_sql: str) -> None:
+    guard = SQLGuard(max_rows=100)
+    res = guard.validate_and_sanitize(percent_limit_sql)
+    assert res.allowed is False
+    assert "blocked_limit_percent" in res.violations
+
+
+@pytest.mark.parametrize(
+    "tricky_limit_sql",
+    [
+        "SELECT * FROM customers ORDER BY customer_id LIMIT 50 WITH TIES",
+        "SELECT * FROM customers FETCH FIRST 500 ROWS ONLY",
+    ],
+)
+def test_caps_limit_with_ties_and_fetch_first(tricky_limit_sql: str) -> None:
     guard = SQLGuard(max_rows=100)
     res = guard.validate_and_sanitize(tricky_limit_sql)
     assert res.allowed is True
     assert res.sanitized_sql is not None
     upper_sql = res.sanitized_sql.upper()
     assert "LIMIT 100" in upper_sql
-    assert "PERCENT" not in upper_sql
     assert "WITH TIES" not in upper_sql
     assert "FETCH" not in upper_sql

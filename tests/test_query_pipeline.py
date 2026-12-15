@@ -200,15 +200,14 @@ def test_self_correcting_hard_stops_after_max_two_retries(
     assert result.error is not None
 
 
-def test_self_correcting_never_bypasses_sql_guard_on_repair_attempts(
+def test_self_correcting_never_auto_repairs_guard_blocked_sql(
     pipeline_env: tuple[duckdb.DuckDBPyConnection, SafeSQLExecutor, SchemaCatalog, SemanticLayer],
 ) -> None:
     _, executor, catalog, semantic_layer = pipeline_env
     gen = _ScriptedSQLGenerator(
         initial_sql="DROP TABLE customers;",
         repair_sequence=[
-            "DELETE FROM orders WHERE order_id = 1;",
-            "SELECT * FROM read_csv('/etc/passwd');",
+            "SELECT COUNT(*) FROM customers;",  # Must NEVER be called
         ],
     )
     pipeline = QueryPipeline(
@@ -223,8 +222,77 @@ def test_self_correcting_never_bypasses_sql_guard_on_repair_attempts(
 
     assert result.success is False
     assert result.guard_blocked is True
-    assert result.retries_used == 2
+    assert result.retries_used == 0
     assert result.recovered_via_retry is False
-    assert len(result.attempts) == 3
-    assert all(a.status == "guard_blocked" for a in result.attempts)
-    assert all(a.error_type == "SQLGuardError" for a in result.attempts)
+    assert len(result.attempts) == 1
+    assert result.attempts[0].status == "guard_blocked"
+    assert result.attempts[0].error_type == "guard_blocked"
+    assert len(gen.repair_calls) == 0
+
+
+def test_self_correcting_blocks_unsafe_sql_produced_during_repair(
+    pipeline_env: tuple[duckdb.DuckDBPyConnection, SafeSQLExecutor, SchemaCatalog, SemanticLayer],
+) -> None:
+    _, executor, catalog, semantic_layer = pipeline_env
+    gen = _ScriptedSQLGenerator(
+        initial_sql="SELECT nonexistent_col FROM subscriptions",
+        repair_sequence=["DELETE FROM orders WHERE order_id = 1;"],
+    )
+    pipeline = QueryPipeline(
+        generator=gen,
+        executor=executor,
+        catalog=catalog,
+        semantic_layer=semantic_layer,
+        max_retries=2,
+    )
+
+    result = pipeline.run("What is total active MRR?", mode=PipelineMode.SELF_CORRECTING)
+
+    assert result.success is False
+    assert result.guard_blocked is True
+    assert [a.status for a in result.attempts] == ["execution_error", "guard_blocked"]
+    assert result.attempts[1].error_type == "guard_blocked"
+    assert len(gen.repair_calls) == 1
+
+
+def test_self_correcting_recovers_from_semantic_error_via_repair(
+    pipeline_env: tuple[duckdb.DuckDBPyConnection, SafeSQLExecutor, SchemaCatalog, SemanticLayer],
+) -> None:
+    _, executor, catalog, semantic_layer = pipeline_env
+    leaky_q12 = (
+        "SELECT priority, AVG(csat_score) AS avg_csat, "
+        "AVG(resolution_hours) AS avg_resolution_hours "
+        "FROM support_tickets WHERE csat_score IS NOT NULL GROUP BY priority"
+    )
+    fixed_q12 = (
+        "SELECT priority, ROUND(AVG(csat_score), 2) AS avg_csat, "
+        "ROUND(AVG(resolution_hours), 2) AS avg_resolution_hours "
+        "FROM support_tickets GROUP BY priority ORDER BY avg_resolution_hours ASC"
+    )
+    gen = _ScriptedSQLGenerator(
+        initial_sql=leaky_q12,
+        repair_sequence=[fixed_q12],
+    )
+    pipeline = QueryPipeline(
+        generator=gen,
+        executor=executor,
+        catalog=catalog,
+        semantic_layer=semantic_layer,
+        max_retries=2,
+    )
+
+    result = pipeline.run(
+        "For each ticket priority, compute average CSAT and average resolution hours.",
+        mode=PipelineMode.SELF_CORRECTING,
+    )
+
+    assert result.success is True
+    assert result.retries_used == 1
+    assert result.recovered_via_retry is True
+    assert result.semantic_issues_caught == 1
+    assert result.semantic_recovered_via_retry is True
+    assert [a.status for a in result.attempts] == ["semantic_error", "success"]
+    assert result.attempts[0].error_type == "semantic_error"
+    assert "METRIC_FILTER_LEAK" in (result.attempts[0].error_message or "")
+    assert len(gen.repair_calls) == 1
+    assert "METRIC_FILTER_LEAK" in gen.repair_calls[0]["error_message"]

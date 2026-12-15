@@ -20,12 +20,11 @@ flowchart TD
     API -->|"Ad-hoc Upload"| USM["UploadSessionManager (Isolated :memory: DuckDB)"]
     API -->|"Default Enterprise DB"| ENT["Enterprise DuckDB (read_only=True)"]
 
-    USM --> PRUNE["SchemaPruner + YAML Semantic Layer"]
-    ENT --> PRUNE
-
-    PRUNE --> GEN["GeminiSQLGenerator (gemini-3.5-flash-lite)"]
+    USM -->|"Session SchemaCatalog (Empty Semantic Layer)"| GEN["GeminiSQLGenerator (gemini-3.5-flash-lite)"]
+    ENT --> PRUNE["SchemaPruner + YAML Semantic Layer"]
+    PRUNE --> GEN
     GEN --> GUARD["SQLGuard (sqlglot AST + LIMIT Cap)"]
-    GUARD --> EXEC["SafeSQLExecutor (conn.interrupt() Timeout)"]
+    GUARD --> EXEC["SafeSQLExecutor (Engine Sandbox + Timeout)"]
 
     EXEC -->|"Guard / Execution Error (max 2 retries)"| LOOP["Bounded Self-Correction Loop"]
     LOOP --> GEN
@@ -37,14 +36,18 @@ flowchart TD
     GUARD -->|"Blocked Payload"| AUDIT
 ```
 
-### Core Safety Guarantees
+### Core Safety Guarantees & Threat Model
 
-- **AST-Level Read-Only SQL Guard (`sqlglot`)**: Rejects DDL/DML (`DROP`, `DELETE`, `INSERT`, `UPDATE`, `ALTER`, `CREATE`, `TRUNCATE`, `COPY`, `ATTACH`, `PRAGMA`, etc.), multi-statement injections, file-path table literals, and unsafe DuckDB table functions (`read_csv`, `read_parquet`, `read_json`, `glob`, `httpfs`, `getenv`, `duckdb_secrets`, `sqlite_attach`, etc.).
-- **Read-Only Database Connections**: Enterprise analytics queries execute against DuckDB opened with `read_only=True`.
-- **Query Timeout & Row-Limit Enforcement**: Automatically injects or caps outer `LIMIT` clauses (default `100` rows) and interrupts long-running queries via a background timer calling `conn.interrupt()`.
-- **Isolated Ad-Hoc Upload Sessions**: Uploaded `.csv` and `.parquet` files are strictly validated (extension, non-empty, max size), sanitized into safe SQL identifiers (`^[a-z][a-z0-9_]{0,62}$`), loaded into brand-new isolated `:memory:` DuckDB connections via an auto-deleted private temporary directory, evicted by TTL/capacity, and queried through the exact same `SQLGuard` + `SafeSQLExecutor`.
-- **Append-Only Audit Immutability**: Every query execution (`success`, `blocked`, `timeout`, `error`) is recorded in SQLite `query_audit_log`, protected at the database engine level by `BEFORE UPDATE` and `BEFORE DELETE` triggers calling `RAISE(ABORT, 'query_audit_log is append-only')`.
-- **Secret-Redacting Structured Logs**: JSON logging filter masks `AIza...` keys, `GEMINI_API_KEY=...` assignments, and `Bearer ...` tokens across messages and structured extra fields.
+- **AST-Level Read-Only SQL Guard (`sqlglot`)**: Rejects DDL/DML (`DROP`, `DELETE`, `INSERT`, `UPDATE`, `ALTER`, `CREATE`, `TRUNCATE`, `COPY`, `ATTACH`, `PRAGMA`, etc.), multi-statement injections, file-path table literals, and unsafe DuckDB functions via both an explicit denylist and prefix/suffix rules (`read_*`, `duckdb_*`, `pragma_*`, `sqlite_*`, `postgres_*`, `mysql_*`, `parquet_*`, `csv_*`, `iceberg_*`, `delta_*`, `*_scan`, `*_attach`, `current_setting`, `sniff_csv`, `query`, `query_table`).
+- **Defense-in-Depth DuckDB Engine Sandbox**: Both enterprise (`read_only=True`) and ad-hoc uploaded sessions lock DuckDB with `enable_external_access = false`, `lock_configuration = true`, `memory_limit = '256MB'`, and `threads = 2`, blocking filesystem/network access and bounding memory exhaustion at the database engine layer even if an AST rule were bypassed.
+- **Query Timeout & Strict Row-Limit Enforcement**: Injects or caps outer `LIMIT` clauses (default `100` rows, replacing `LIMIT ... PERCENT`, `WITH TIES`, and `FETCH FIRST` variants) and interrupts long-running queries via a background timer calling `conn.interrupt()`.
+- **Isolated Ad-Hoc Upload Sessions**: Multipart `.csv`/`.parquet` uploads are stream-read in 64 KB chunks (aborting immediately with HTTP `413` above the size cap before buffering in RAM), sanitized into safe SQL identifiers (`^[a-z][a-z0-9_]{0,62}$`), loaded into isolated `:memory:` DuckDB connections via an auto-deleted private temporary directory, locked down with `enable_external_access = false`, managed with lock-safe LRU/TTL eviction, and queried through `SQLGuard` + `SafeSQLExecutor`.
+- **Append-Only Audit Logging**: Every query execution (`success`, `blocked`, `timeout`, `error`) is recorded in SQLite `query_audit_log` with `BEFORE UPDATE` and `BEFORE DELETE` triggers (`RAISE(ABORT, 'query_audit_log is append-only')`) enforcing application-layer immutability.
+- **Secret-Redacting Logs & Non-Root Container**: Structured JSON logging masks `AIza...` keys, `GEMINI_API_KEY=...` assignments, and `Bearer ...` tokens; the runtime Docker stage runs as a dedicated non-root `queryguard` user.
+
+> **Security Boundaries (Important for Production Deployment)**:
+> - **Single-tenant / unauthenticated API**: `/api/v1/*` (including `/api/v1/sessions` and `/api/v1/audit`) ships without built-in authentication for local/single-tenant use. For multi-tenant deployments, place an authenticating reverse proxy/gateway in front of FastAPI and scope session IDs per tenant.
+> - **Audit trigger scope**: SQLite `BEFORE UPDATE`/`BEFORE DELETE` triggers prevent accidental or application-level mutation, but are **not** OS-level WORM storage or cryptographic tamper-proofing against a privileged host user with write access to `data/audit.sqlite`.
 
 ---
 
@@ -73,7 +76,8 @@ Evaluated on **25 golden business-analytics queries** (8 Easy, 9 Medium, 8 Hard)
 ### Key Engineering Takeaways & Error Analysis
 
 - **Smaller Context, Stronger Hard-Query Accuracy**: Deterministic schema pruning + canonical YAML metric definitions cut prompt schema context by **67.2%** (`1.64 / 5` tables on average) while lifting Hard-query execution accuracy by **+12.5pp** (`50.0%` vs `37.5%`) without spending an extra LLM call on schema selection.
-- **Boundary of Execution-Error Self-Correction**: All 6 remaining misses on the live run were *silent semantic bugs*—valid DuckDB SQL that executed cleanly with 0 runtime errors, including multi-table join fan-out inflating counts/sums, pre-aggregation `WHERE csat_score IS NOT NULL` filtering that skewed `AVG(resolution_hours)`, and extra projection columns. This highlights why execution-error self-correction reliably fixes schema/binder/syntax faults (100% recovery in fault injection) while semantic correctness depends on metric governance and join-path modeling.
+- **Honest Tradeoff on Medium (`-11.1pp` on `q12`)**: Overall EX remained flat at `76.0%` because `guarded_semantic` gained +1 Hard query while losing 1 Medium query (`q12`). In `config/semantic_layer.yaml`, `avg_csat` specifies a required filter (`support_tickets.csat_score IS NOT NULL`); when `q12` asked for *both* `AVG(csat_score)` and `AVG(resolution_hours)` in one query, the model placed `WHERE csat_score IS NOT NULL` at the query level, inadvertently dropping tickets without CSAT surveys from `AVG(resolution_hours)` (whereas SQL `AVG(csat_score)` already ignores NULLs per-column). This is a real-world semantic-layer pitfall: metric-scoped predicates must be modeled as `FILTER (WHERE ...)` expressions rather than global `WHERE` filters when co-queried with other metrics.
+- **Boundary of Execution-Error Self-Correction**: All 6 remaining misses on the live run were *silent semantic bugs*—valid DuckDB SQL that executed cleanly with 0 runtime errors, including multi-table join fan-out inflating counts/sums, the `q12` pre-aggregation NULL filter above, and extra projection columns. This highlights why execution-error self-correction reliably fixes schema/binder/syntax faults (`100%` recovery in fault injection) while semantic correctness depends on metric governance and join-path modeling.
 - **Zero-Cost Rescoring & Honest Latency**: `evals/run_benchmark.py` supports `--rescore <benchmark.json>` to re-execute saved `final_sql` predictions offline against the deterministic DuckDB database, and excludes `--rpm` rate-limit sleep from per-query `latency_ms`.
 
 ### Reproducing Benchmarks
@@ -162,13 +166,13 @@ Open [http://localhost:8000](http://localhost:8000).
 
 ## Testing & CI
 
-All **99 unit and integration tests** run **100% offline** with zero network calls or API keys required:
+All **114 unit and integration tests** run **100% offline** with zero network calls or API keys required:
 
 ```powershell
 # Python linting
 ruff check .
 
-# Full offline test suite (99 tests)
+# Full offline test suite (114 tests)
 pytest tests -v
 
 # Frontend strict TypeScript check & production build
@@ -215,7 +219,7 @@ queryguard-ai/
 │   ├── pipeline/                   # Bounded self-correcting QueryPipeline & AnalyticsService
 │   ├── semantic/                   # YAML SemanticLayer loader & deterministic SchemaPruner
 │   └── viz/chart_spec.py           # Deterministic zero-LLM auto-charting spec builder
-├── tests/                          # 99 offline unit & FastAPI TestClient integration tests
+├── tests/                          # 114 offline unit & FastAPI TestClient integration tests
 ├── Dockerfile                      # Multi-stage Node 20 frontend + Python 3.12 runtime image
 ├── docker-compose.yml              # One-command containerized deployment with data volume
 └── pyproject.toml                  # Package metadata, dependencies, Ruff & pytest config

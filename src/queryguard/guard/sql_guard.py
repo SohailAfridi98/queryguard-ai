@@ -88,14 +88,38 @@ BLOCKED_FUNCTIONS: Final[frozenset[str]] = frozenset(
         "read_ndjson_auto",
         "read_text",
         "read_blob",
+        "read_xlsx",
+        "read_objects",
         "glob",
         "httpfs",
         "sqlite_attach",
+        "sqlite_scan",
         "postgres_attach",
+        "postgres_scan",
         "mysql_attach",
+        "mysql_scan",
         "duckdb_secrets",
+        "duckdb_settings",
+        "duckdb_databases",
+        "duckdb_extensions",
+        "duckdb_tables",
+        "duckdb_columns",
+        "duckdb_functions",
+        "duckdb_logs",
+        "duckdb_memory",
+        "duckdb_temporary_files",
+        "current_setting",
+        "sniff_csv",
+        "query",
+        "query_table",
+        "st_read",
+        "enable_profile",
         "getenv",
         "parquet_scan",
+        "parquet_metadata",
+        "parquet_schema",
+        "parquet_file_metadata",
+        "parquet_kv_metadata",
         "csv_scan",
         "json_scan",
         "iceberg_scan",
@@ -103,9 +127,38 @@ BLOCKED_FUNCTIONS: Final[frozenset[str]] = frozenset(
     }
 )
 
+_BLOCKED_FUNCTION_PREFIXES: Final[tuple[str, ...]] = (
+    "read_",
+    "duckdb_",
+    "pragma_",
+    "sqlite_",
+    "postgres_",
+    "mysql_",
+    "parquet_",
+    "csv_",
+    "iceberg_",
+    "delta_",
+)
+
+_BLOCKED_FUNCTION_SUFFIXES: Final[tuple[str, ...]] = (
+    "_scan",
+    "_attach",
+)
+
 _BLOCKED_FUNC_CLASS_NAMES: Final[frozenset[str]] = frozenset(
     fn.replace("_", "") for fn in BLOCKED_FUNCTIONS
 )
+
+
+def _is_blocked_function_name(name: str) -> bool:
+    """Return True if a normalized lowercase function name is disallowed."""
+    if name in BLOCKED_FUNCTIONS:
+        return True
+    if name.startswith(_BLOCKED_FUNCTION_PREFIXES):
+        return True
+    if name.endswith(_BLOCKED_FUNCTION_SUFFIXES):
+        return True
+    return False
 
 _LEADING_KEYWORD_RE: Final[re.Pattern[str]] = re.compile(r"^\s*([A-Za-z_]+)")
 _FILE_TABLE_RE: Final[re.Pattern[str]] = re.compile(
@@ -219,7 +272,7 @@ class SQLGuard:
 
                 class_norm = type(node).__name__.lower()
                 matched_func = next(
-                    (name for name in sorted(func_candidates) if name in BLOCKED_FUNCTIONS),
+                    (name for name in sorted(func_candidates) if _is_blocked_function_name(name)),
                     None,
                 )
                 if matched_func is None and class_norm in _BLOCKED_FUNC_CLASS_NAMES:
@@ -264,15 +317,28 @@ class SQLGuard:
                 return root.limit(self.max_rows)
             return root
 
-        limit_expr = limit_node.expression
-        if isinstance(limit_expr, exp.Literal) and not limit_expr.is_string:
-            try:
-                requested = int(limit_expr.this)
-            except (TypeError, ValueError):
-                requested = self.max_rows + 1
-            if 0 <= requested <= self.max_rows:
-                return root
+        if isinstance(limit_node, exp.Limit):
+            limit_options = limit_node.args.get("limit_options")
+            has_unsafe_option = bool(
+                limit_options is not None
+                and (
+                    limit_options.args.get("percent")
+                    or limit_options.args.get("with_ties")
+                )
+            )
+            limit_expr = limit_node.expression
+            if (
+                not has_unsafe_option
+                and isinstance(limit_expr, exp.Literal)
+                and not limit_expr.is_string
+            ):
+                try:
+                    requested = int(limit_expr.this)
+                except (TypeError, ValueError):
+                    requested = self.max_rows + 1
+                if 0 <= requested <= self.max_rows:
+                    return root
 
-        # Cap oversized, negative, ALL, or non-literal limits to max_rows
+        # Cap oversized, negative, ALL, PERCENT, WITH TIES, FETCH, or non-literal limits
         root.set("limit", exp.Limit(expression=exp.Literal.number(self.max_rows)))
         return root

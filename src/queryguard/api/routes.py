@@ -197,16 +197,25 @@ async def upload_session_file(
 ) -> UploadSessionInfo:
     """Upload a CSV or Parquet file into an isolated in-memory DuckDB session."""
     filename = file.filename or ""
-    content = await file.read()
+    max_bytes = session_manager.max_file_size_bytes
+    chunk_size = 64 * 1024
+    buffer = bytearray()
 
-    if len(content) > session_manager.max_file_size_bytes:
-        raise HTTPException(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail=(
-                f"Uploaded file exceeds maximum allowed size of "
-                f"{session_manager.max_file_size_mb} MB."
-            ),
-        )
+    while True:
+        chunk = await file.read(chunk_size)
+        if not chunk:
+            break
+        buffer.extend(chunk)
+        if len(buffer) > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=(
+                    f"Uploaded file exceeds maximum allowed size of "
+                    f"{session_manager.max_file_size_mb} MB."
+                ),
+            )
+
+    content = bytes(buffer)
 
     try:
         return session_manager.create_session(filename=filename, content=content)

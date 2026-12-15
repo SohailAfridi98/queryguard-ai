@@ -169,3 +169,44 @@ def test_ttl_eviction_max_sessions_and_delete() -> None:
             manager.get_session(s3.session_id)
     finally:
         manager.close_all()
+
+
+def test_lru_eviction_keeps_recently_accessed_session() -> None:
+    current_time = [datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)]
+    manager = UploadSessionManager(
+        max_file_size_mb=5,
+        max_sessions=2,
+        ttl_seconds=600,
+        clock=lambda: current_time[0],
+    )
+    try:
+        s1 = manager.create_session("one.csv", SAMPLE_CSV)
+        s2 = manager.create_session("two.csv", SAMPLE_CSV)
+
+        # Access s1 so s2 becomes the least-recently-used session
+        current_time[0] = current_time[0] + timedelta(seconds=10)
+        assert manager.get_session(s1.session_id).session_id == s1.session_id
+
+        # Creating s3 evicts s2 (LRU) while keeping s1 active
+        s3 = manager.create_session("three.csv", SAMPLE_CSV)
+        assert [s.session_id for s in manager.list_sessions()] == [s1.session_id, s3.session_id]
+        with pytest.raises(SessionNotFoundError):
+            manager.get_session(s2.session_id)
+    finally:
+        manager.close_all()
+
+
+def test_uploaded_session_locks_external_access_and_config_at_engine_level() -> None:
+    manager = UploadSessionManager()
+    try:
+        info = manager.create_session("sales.csv", SAMPLE_CSV)
+        session = manager.get_session(info.session_id)
+
+        # Even bypassing SQLGuard, DuckDB itself blocks external access and config mutation
+        with pytest.raises(duckdb.PermissionException):
+            session.conn.execute("SELECT * FROM read_csv_auto('nonexistent.csv')")
+
+        with pytest.raises(duckdb.InvalidInputException):
+            session.conn.execute("SET enable_external_access = true")
+    finally:
+        manager.close_all()

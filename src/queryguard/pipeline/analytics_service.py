@@ -126,6 +126,10 @@ class AnalyticsService:
                 max_retries=self.max_retries,
             )
             with upload_session.lock:
+                if upload_session.closed:
+                    raise SessionNotFoundError(
+                        f"Upload session '{session_id}' was closed before execution."
+                    )
                 pipeline_result = pipeline.run(question, mode=resolved_mode)
         else:
             pipeline = QueryPipeline(

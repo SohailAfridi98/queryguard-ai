@@ -102,6 +102,8 @@ class UploadSession:
     info: UploadSessionInfo
     conn: duckdb.DuckDBPyConnection
     lock: threading.RLock = field(default_factory=threading.RLock)
+    last_accessed_utc: datetime = field(default_factory=lambda: datetime.now(UTC))
+    closed: bool = False
 
     @property
     def session_id(self) -> str:
@@ -167,6 +169,15 @@ def _close_quietly(conn: duckdb.DuckDBPyConnection) -> None:
         pass
 
 
+def _close_session_safely(session: UploadSession) -> None:
+    """Acquire the session lock before closing DuckDB so in-flight queries finish cleanly."""
+    with session.lock:
+        if session.closed:
+            return
+        session.closed = True
+        _close_quietly(session.conn)
+
+
 class UploadSessionManager:
     """Manages isolated in-memory DuckDB sessions for ad-hoc CSV/Parquet uploads."""
 
@@ -176,6 +187,8 @@ class UploadSessionManager:
         max_file_size_mb: int = 10,
         max_sessions: int = 20,
         ttl_seconds: int = 1800,
+        memory_limit: str = "256MB",
+        threads: int = 2,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         if max_file_size_mb <= 0:
@@ -184,11 +197,15 @@ class UploadSessionManager:
             raise ValueError("max_sessions must be positive")
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be positive")
+        if threads <= 0:
+            raise ValueError("threads must be positive")
 
         self.max_file_size_mb = int(max_file_size_mb)
         self.max_file_size_bytes = self.max_file_size_mb * 1024 * 1024
         self.max_sessions = int(max_sessions)
         self.ttl_seconds = int(ttl_seconds)
+        self.memory_limit = memory_limit
+        self.threads = int(threads)
         self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
         self._lock = threading.RLock()
         self._sessions: dict[str, UploadSession] = {}
@@ -197,23 +214,27 @@ class UploadSessionManager:
         now = self._clock()
         return now if now.tzinfo is not None else now.replace(tzinfo=UTC)
 
-    def _prune_expired_locked(self, now: datetime) -> None:
+    def _pop_expired_locked(self, now: datetime) -> list[UploadSession]:
         expired_ids = [
             sid
             for sid, sess in self._sessions.items()
             if now >= sess.info.expires_at_utc
         ]
+        removed_sessions: list[UploadSession] = []
         for sid in expired_ids:
             removed = self._sessions.pop(sid, None)
             if removed is not None:
-                _close_quietly(removed.conn)
+                removed_sessions.append(removed)
+        return removed_sessions
 
-    def _evict_oldest_locked(self) -> None:
+    def _pop_lru_locked(self) -> list[UploadSession]:
+        removed_sessions: list[UploadSession] = []
         while len(self._sessions) >= self.max_sessions:
-            oldest_sid = next(iter(self._sessions))
-            removed = self._sessions.pop(oldest_sid, None)
+            lru_sid = next(iter(self._sessions))
+            removed = self._sessions.pop(lru_sid, None)
             if removed is not None:
-                _close_quietly(removed.conn)
+                removed_sessions.append(removed)
+        return removed_sessions
 
     def create_session(self, filename: str, content: bytes) -> UploadSessionInfo:
         """Validate and load a CSV or Parquet payload into a brand-new isolated DuckDB session."""
@@ -237,7 +258,13 @@ class UploadSessionManager:
             )
 
         table_name = sanitize_table_name(clean_filename)
-        conn = duckdb.connect(":memory:")
+        conn = duckdb.connect(
+            ":memory:",
+            config={
+                "memory_limit": self.memory_limit,
+                "threads": self.threads,
+            },
+        )
         try:
             with tempfile.TemporaryDirectory(prefix="queryguard_upload_") as tmp_dir:
                 tmp_file = Path(tmp_dir) / f"upload{ext}"
@@ -252,6 +279,10 @@ class UploadSessionManager:
             table_info = catalog.get_table(table_name)
             if table_info is None:
                 raise UploadValidationError("Uploaded dataset did not produce a readable table.")
+
+            # Lock down the session connection so subsequent queries cannot access host files/net.
+            conn.execute("SET enable_external_access = false")
+            conn.execute("SET lock_configuration = true")
         except UploadValidationError:
             _close_quietly(conn)
             raise
@@ -272,44 +303,73 @@ class UploadSessionManager:
             created_at_utc=now,
             expires_at_utc=expires_at,
         )
-        session = UploadSession(info=info, conn=conn)
+        session = UploadSession(info=info, conn=conn, last_accessed_utc=now)
 
+        evicted: list[UploadSession] = []
         with self._lock:
-            self._prune_expired_locked(now)
-            self._evict_oldest_locked()
+            evicted.extend(self._pop_expired_locked(now))
+            evicted.extend(self._pop_lru_locked())
             self._sessions[session_id] = session
+
+        for stale in evicted:
+            _close_session_safely(stale)
 
         return info
 
     def get_session(self, session_id: str) -> UploadSession:
-        """Return an active UploadSession by ID, raising SessionNotFoundError if absent/expired."""
+        """Return an active UploadSession by ID, updating LRU order and raising if absent."""
+        now = self._now()
+        evicted: list[UploadSession] = []
+        session: UploadSession | None = None
         with self._lock:
-            self._prune_expired_locked(self._now())
+            evicted.extend(self._pop_expired_locked(now))
             session = self._sessions.get(session_id)
-            if session is None:
-                raise SessionNotFoundError(f"Upload session '{session_id}' not found or expired.")
-            return session
+            if session is not None:
+                session.last_accessed_utc = now
+                # Refresh LRU position by reinserting at the tail of the dict
+                del self._sessions[session_id]
+                self._sessions[session_id] = session
+
+        for stale in evicted:
+            _close_session_safely(stale)
+
+        if session is None or session.closed:
+            raise SessionNotFoundError(f"Upload session '{session_id}' not found or expired.")
+        return session
 
     def delete_session(self, session_id: str) -> bool:
-        """Close and delete an upload session. Returns True if a session was removed."""
+        """Close and delete an upload session safely. Returns True if a session was removed."""
+        now = self._now()
+        evicted: list[UploadSession] = []
+        removed: UploadSession | None = None
         with self._lock:
-            self._prune_expired_locked(self._now())
+            evicted.extend(self._pop_expired_locked(now))
             removed = self._sessions.pop(session_id, None)
-            if removed is None:
-                return False
-            _close_quietly(removed.conn)
-            return True
+
+        for stale in evicted:
+            _close_session_safely(stale)
+
+        if removed is None:
+            return False
+        _close_session_safely(removed)
+        return True
 
     def list_sessions(self) -> list[UploadSessionInfo]:
         """Prune expired sessions and return metadata for all active sessions."""
+        now = self._now()
+        evicted: list[UploadSession] = []
         with self._lock:
-            self._prune_expired_locked(self._now())
-            return [sess.info for sess in self._sessions.values()]
+            evicted.extend(self._pop_expired_locked(now))
+            active = [sess.info for sess in self._sessions.values()]
+
+        for stale in evicted:
+            _close_session_safely(stale)
+        return active
 
     def close_all(self) -> None:
-        """Close all active DuckDB session connections and clear the registry."""
+        """Close all active DuckDB session connections safely and clear the registry."""
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
         for sess in sessions:
-            _close_quietly(sess.conn)
+            _close_session_safely(sess)

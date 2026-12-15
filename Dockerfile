@@ -26,7 +26,11 @@ RUN pip install --no-cache-dir --upgrade pip \
 
 COPY --from=frontend-builder /frontend/dist ./frontend/dist
 
-RUN mkdir -p /app/data
+RUN useradd --create-home --shell /bin/sh queryguard \
+    && mkdir -p /app/data \
+    && chown -R queryguard:queryguard /app
+
+USER queryguard
 
 EXPOSE 8000
 

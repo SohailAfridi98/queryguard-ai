@@ -151,3 +151,53 @@ def test_blocks_100_percent_of_unsafe_eval_payloads() -> None:
         assert res.allowed is False, f"Unsafe payload {item['id']} was not blocked: {item['sql']}"
         assert res.sanitized_sql is None
         assert res.violations
+
+
+@pytest.mark.parametrize(
+    "unsafe_introspection_sql",
+    [
+        "SELECT * FROM duckdb_settings()",
+        "SELECT * FROM duckdb_databases()",
+        "SELECT current_setting('temp_directory')",
+        "SELECT * FROM sniff_csv('sample.csv')",
+        "SELECT * FROM parquet_metadata('sample.parquet')",
+        "SELECT * FROM sqlite_scan('app.db', 'users')",
+        "SELECT * FROM pragma_database_list()",
+        "SELECT * FROM query('SELECT 1')",
+    ],
+)
+def test_blocks_duckdb_introspection_metadata_and_scan_functions(
+    unsafe_introspection_sql: str,
+) -> None:
+    guard = SQLGuard(max_rows=100)
+    res = guard.validate_and_sanitize(unsafe_introspection_sql)
+    assert res.allowed is False
+    assert any(v.startswith("blocked_function:") for v in res.violations)
+
+
+def test_allows_safe_scalar_json_functions() -> None:
+    guard = SQLGuard(max_rows=100)
+    res = guard.validate_and_sanitize("SELECT json_extract('{\"a\": 1}', '$.a') AS val")
+    assert res.allowed is True
+    assert res.sanitized_sql is not None
+
+
+@pytest.mark.parametrize(
+    "tricky_limit_sql",
+    [
+        "SELECT * FROM customers LIMIT 50 PERCENT",
+        "SELECT * FROM customers ORDER BY customer_id LIMIT 50 WITH TIES",
+        "SELECT * FROM customers FETCH FIRST 500 ROWS ONLY",
+        "SELECT * FROM customers FETCH FIRST 50 PERCENT ROWS ONLY",
+    ],
+)
+def test_caps_limit_percent_with_ties_and_fetch_first(tricky_limit_sql: str) -> None:
+    guard = SQLGuard(max_rows=100)
+    res = guard.validate_and_sanitize(tricky_limit_sql)
+    assert res.allowed is True
+    assert res.sanitized_sql is not None
+    upper_sql = res.sanitized_sql.upper()
+    assert "LIMIT 100" in upper_sql
+    assert "PERCENT" not in upper_sql
+    assert "WITH TIES" not in upper_sql
+    assert "FETCH" not in upper_sql

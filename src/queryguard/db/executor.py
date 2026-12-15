@@ -37,12 +37,18 @@ class SafeSQLExecutor:
         timeout_seconds: float = 5.0,
         *,
         conn: duckdb.DuckDBPyConnection | None = None,
+        memory_limit: str = "256MB",
+        threads: int = 2,
     ) -> None:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
+        if threads <= 0:
+            raise ValueError("threads must be positive")
 
         self.guard = guard or SQLGuard()
         self.timeout_seconds = float(timeout_seconds)
+        self.memory_limit = memory_limit
+        self.threads = int(threads)
 
         self._injected_conn: duckdb.DuckDBPyConnection | None = conn
         self._db_path: Path | None = None
@@ -75,7 +81,16 @@ class SafeSQLExecutor:
 
         if owns_connection:
             assert self._db_path is not None
-            active_conn = duckdb.connect(str(self._db_path), read_only=True)
+            active_conn = duckdb.connect(
+                str(self._db_path),
+                read_only=True,
+                config={
+                    "enable_external_access": False,
+                    "memory_limit": self.memory_limit,
+                    "threads": self.threads,
+                },
+            )
+            active_conn.execute("SET lock_configuration = true")
         else:
             assert self._injected_conn is not None
             active_conn = self._injected_conn
